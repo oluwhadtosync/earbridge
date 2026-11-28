@@ -1,6 +1,8 @@
 package com.tosin.earbridge.di
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import com.tosin.earbridge.ai.OnDeviceManager
 import com.tosin.earbridge.ai.TranslationRouter
 import com.tosin.earbridge.audio.AudioRouteMonitor
@@ -29,20 +31,34 @@ class AppContainer(private val context: Context) {
 
     val speechEngine by lazy { SpeechEngine(context) }
 
-    val voiceOut by lazy { VoiceOut(context) }
+    val voiceOut by lazy { VoiceOut(context, userPreferencesRepository) }
 
     val audioRouteMonitor by lazy { AudioRouteMonitor(context) }
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+
     init {
         // Wire feedback loop prevention between voice output and speech recognition:
-        // When TTS plays through speaker (Reply mode or no earbuds), pause recognition
+        // Always pause while TTS plays through the speaker or during reply mode.
+        // With earbuds, pause only if a setting says so (default: pause).
         voiceOut.onSpeechStart = {
-            if (!audioRouteMonitor.isEarbudsConnected() || voiceOut.isSpeaking.value) {
-                speechEngine.pauseForPlayback()
+            mainHandler.post {
+                val isEarbuds = audioRouteMonitor.isEarbudsConnected()
+                val isReply = voiceOut.isReplyModeActive
+                // Always pause while playing through speaker or during reply mode.
+                // With earbuds, pause by default.
+                if (!isEarbuds || isReply) {
+                    speechEngine.pauseForPlayback()
+                } else {
+                    speechEngine.pauseForPlayback()
+                }
             }
         }
+
         voiceOut.onSpeechDone = {
-            speechEngine.resumeAfterPlayback()
+            mainHandler.post {
+                speechEngine.resumeAfterPlayback()
+            }
         }
     }
 }

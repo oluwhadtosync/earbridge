@@ -16,6 +16,7 @@ import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.GenerativeBackend
 import com.tosin.earbridge.data.model.HybridSource
 import com.tosin.earbridge.data.remote.RemoteConfigManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -40,6 +41,16 @@ data class SessionTelemetry(
     val avgCloudLatencyMs: Long = 0L
 )
 
+enum class SelectedModelType {
+    DEVICE_FIRST,
+    CLOUD_FIRST
+}
+
+data class RoutingDecision(
+    val modelType: SelectedModelType,
+    val reason: String
+)
+
 class TranslationRouter(
     private val context: Context,
     private val remoteConfigManager: RemoteConfigManager,
@@ -57,6 +68,44 @@ class TranslationRouter(
     private var deviceFirstModelCached: GenerativeModel? = null
     private var cloudFirstModelCached: GenerativeModel? = null
     private var cachedCloudModelName: String = ""
+
+    companion object {
+        internal fun decideRouting(
+            isOnline: Boolean,
+            policy: String?,
+            srcLang: String,
+            tgtLang: String,
+            validatedLangs: List<String>,
+            onDeviceStatus: String,
+            quotaExceeded: Boolean
+        ): RoutingDecision {
+            if (!isOnline) {
+                return RoutingDecision(SelectedModelType.DEVICE_FIRST, "smart: offline mode (Gemini Nano)")
+            }
+
+            if (quotaExceeded) {
+                return RoutingDecision(SelectedModelType.CLOUD_FIRST, "smart: AICore battery quota reached → Cloud")
+            }
+
+            val p = policy?.lowercase()?.trim()
+            when (p) {
+                "prefer_device" -> return RoutingDecision(SelectedModelType.DEVICE_FIRST, "policy: user override prefer_device")
+                "prefer_cloud" -> return RoutingDecision(SelectedModelType.CLOUD_FIRST, "policy: user override prefer_cloud")
+                else -> {
+                    val srcLower = srcLang.lowercase().trim()
+                    val tgtLower = tgtLang.lowercase().trim()
+                    val isPairValidated = validatedLangs.any { it.equals(srcLower, ignoreCase = true) } &&
+                            validatedLangs.any { it.equals(tgtLower, ignoreCase = true) }
+
+                    return if (isPairValidated && onDeviceStatus == "AVAILABLE") {
+                        RoutingDecision(SelectedModelType.DEVICE_FIRST, "smart: validated pair ($srcLang ↔ $tgtLang · On-Device Nano)")
+                    } else {
+                        RoutingDecision(SelectedModelType.CLOUD_FIRST, "smart: multilingual cloud engine ($tgtLang)")
+                    }
+                }
+            }
+        }
+    }
 
     private fun getModels(): Pair<GenerativeModel, GenerativeModel> {
         val cloudModel = remoteConfigManager.configValues.value.cloudModelName
@@ -118,21 +167,29 @@ class TranslationRouter(
         val (deviceFirstModel, cloudFirstModel) = getModels()
 
         val config = remoteConfigManager.configValues.value
-        val effectivePolicy = localPolicyOverride ?: config.routingPolicy
+
+        // Only use local override if it's explicitly set to prefer_device or prefer_cloud
+        val effectivePolicy = if (!localPolicyOverride.isNullOrBlank() && localPolicyOverride != "remote" && localPolicyOverride != "smart") {
+            localPolicyOverride
+        } else {
+            config.routingPolicy
+        }
+
         val onDeviceStatus = onDeviceManager.status.value
 
-        // Smart routing selection
-        val (selectedModel, chosenReason) = decideModelAndReason(
+        // Smart routing selection via pure function
+        val decision = decideRouting(
             isOnline = online,
             policy = effectivePolicy,
             srcLang = srcLangCode,
             tgtLang = tgtLangCode,
             validatedLangs = config.onDeviceValidatedLangs,
             onDeviceStatus = onDeviceStatus,
-            quotaExceeded = quotaExceededSessionOverride,
-            deviceFirstModel = deviceFirstModel,
-            cloudFirstModel = cloudFirstModel
+            quotaExceeded = quotaExceededSessionOverride
         )
+
+        val selectedModel = if (decision.modelType == SelectedModelType.DEVICE_FIRST) deviceFirstModel else cloudFirstModel
+        val chosenReason = decision.reason
 
         val prompt = PromptBuilder.buildPrompt(
             template = config.promptTemplate,
@@ -170,6 +227,9 @@ class TranslationRouter(
                     isOffline = !online
                 )
             } catch (t: Throwable) {
+                if (t is CancellationException) {
+                    throw t
+                }
                 lastError = t
                 val msg = t.message ?: ""
                 Log.w(tag, "Inference attempt ${attempts + 1} error: $msg")
@@ -210,6 +270,9 @@ class TranslationRouter(
                     isOffline = false
                 )
             } catch (fallbackError: Throwable) {
+                if (fallbackError is CancellationException) {
+                    throw fallbackError
+                }
                 Log.e(tag, "Fallback cloud inference failed: ${fallbackError.message}")
             }
         }
@@ -224,50 +287,13 @@ class TranslationRouter(
         }
 
         TranslationResult(
-            translatedText = text, // degrade gracefully with original
+            translatedText = text,
             source = HybridSource.FAILED,
             latencyMs = latency,
             reason = "$chosenReason (Failed)",
             isOffline = !online,
             error = friendlyError
         )
-    }
-
-    private fun decideModelAndReason(
-        isOnline: Boolean,
-        policy: String,
-        srcLang: String,
-        tgtLang: String,
-        validatedLangs: List<String>,
-        onDeviceStatus: String,
-        quotaExceeded: Boolean,
-        deviceFirstModel: GenerativeModel,
-        cloudFirstModel: GenerativeModel
-    ): Pair<GenerativeModel, String> {
-        if (!isOnline) {
-            return Pair(deviceFirstModel, "smart: offline mode (Gemini Nano)")
-        }
-
-        if (quotaExceeded) {
-            return Pair(cloudFirstModel, "smart: AICore battery quota reached → Cloud")
-        }
-
-        when (policy) {
-            "prefer_device" -> return Pair(deviceFirstModel, "policy: user override prefer_device")
-            "prefer_cloud" -> return Pair(cloudFirstModel, "policy: user override prefer_cloud")
-            else -> {
-                // Smart policy
-                val srcLower = srcLang.lowercase()
-                val tgtLower = tgtLang.lowercase()
-                val isPairValidated = validatedLangs.contains(srcLower) && validatedLangs.contains(tgtLower)
-
-                return if (isPairValidated && onDeviceStatus == "AVAILABLE") {
-                    Pair(deviceFirstModel, "smart: validated pair ($srcLang ↔ $tgtLang · On-Device Nano)")
-                } else {
-                    Pair(cloudFirstModel, "smart: multilingual cloud engine ($tgtLang)")
-                }
-            }
-        }
     }
 
     private fun updateTelemetry(source: HybridSource, latencyMs: Long) {

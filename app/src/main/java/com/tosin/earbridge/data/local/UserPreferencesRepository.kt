@@ -17,7 +17,8 @@ data class UserSettings(
     val speechRate: Float = 1.0f,
     val captionOnlyMode: Boolean = false,
     val keepScreenOn: Boolean = true,
-    val routingPolicyOverride: String = "smart", // smart, prefer_device, prefer_cloud
+    val routingPolicyOverride: String? = null, // null / "remote" means use Remote Config. Otherwise "prefer_device" or "prefer_cloud"
+    val pauseOnEarbuds: Boolean = true,
     val onboardingCompleted: Boolean = false
 )
 
@@ -28,16 +29,25 @@ class UserPreferencesRepository(private val context: Context) {
     private val keyCaptionOnly = booleanPreferencesKey("caption_only")
     private val keyKeepScreenOn = booleanPreferencesKey("keep_screen_on")
     private val keyRoutingPolicy = stringPreferencesKey("routing_policy_override")
+    private val keyPauseOnEarbuds = booleanPreferencesKey("pause_on_earbuds")
     private val keyOnboardingDone = booleanPreferencesKey("onboarding_completed")
 
     val settingsFlow: Flow<UserSettings> = context.dataStore.data.map { prefs ->
+        val rawRouting = prefs[keyRoutingPolicy]
+        val effectiveRouting = if (rawRouting.isNullOrBlank() || rawRouting == "remote" || rawRouting == "smart") {
+            null
+        } else {
+            rawRouting
+        }
+
         UserSettings(
             defaultSrcLang = prefs[keySrcLang] ?: "fr",
             defaultTgtLang = prefs[keyTgtLang] ?: "en",
             speechRate = prefs[keySpeechRate] ?: 1.0f,
             captionOnlyMode = prefs[keyCaptionOnly] ?: false,
             keepScreenOn = prefs[keyKeepScreenOn] ?: true,
-            routingPolicyOverride = prefs[keyRoutingPolicy] ?: "smart",
+            routingPolicyOverride = effectiveRouting,
+            pauseOnEarbuds = prefs[keyPauseOnEarbuds] ?: true,
             onboardingCompleted = prefs[keyOnboardingDone] ?: false
         )
     }
@@ -67,9 +77,19 @@ class UserPreferencesRepository(private val context: Context) {
         }
     }
 
-    suspend fun updateRoutingPolicyOverride(policy: String) {
+    suspend fun updateRoutingPolicyOverride(policy: String?) {
         context.dataStore.edit { prefs ->
-            prefs[keyRoutingPolicy] = policy
+            if (policy.isNullOrBlank() || policy == "remote" || policy == "smart") {
+                prefs.remove(keyRoutingPolicy)
+            } else {
+                prefs[keyRoutingPolicy] = policy
+            }
+        }
+    }
+
+    suspend fun updatePauseOnEarbuds(enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[keyPauseOnEarbuds] = enabled
         }
     }
 

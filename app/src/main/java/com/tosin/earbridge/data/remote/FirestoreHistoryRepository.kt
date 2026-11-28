@@ -68,10 +68,11 @@ class FirestoreHistoryRepository {
                     "translated" to line.translated,
                     "srcLang" to line.srcLang,
                     "tgtLang" to line.tgtLang,
-                    "inferenceSource" to if (line.inferenceSource == HybridSource.ON_DEVICE) "ON_DEVICE" else "IN_CLOUD",
+                    "inferenceSource" to line.inferenceSource.name,
                     "latencyMs" to line.latencyMs,
                     "routeReason" to line.routeReason,
                     "offline" to line.isOffline,
+                    "error" to line.translationError,
                     "createdAt" to com.google.firebase.Timestamp(java.util.Date(line.createdAt))
                 )
                 linesBatch.set(lineDoc, lineData)
@@ -96,10 +97,11 @@ class FirestoreHistoryRepository {
                 "translated" to line.translated,
                 "srcLang" to line.srcLang,
                 "tgtLang" to line.tgtLang,
-                "inferenceSource" to if (line.inferenceSource == HybridSource.ON_DEVICE) "ON_DEVICE" else "IN_CLOUD",
+                "inferenceSource" to line.inferenceSource.name,
                 "latencyMs" to line.latencyMs,
                 "routeReason" to line.routeReason,
                 "offline" to line.isOffline,
+                "error" to line.translationError,
                 "createdAt" to com.google.firebase.Timestamp(java.util.Date(line.createdAt))
             )
             lineDoc.set(lineData).await()
@@ -158,6 +160,13 @@ class FirestoreHistoryRepository {
                 val dirStr = doc.getString("direction") ?: "listen"
                 val sourceStr = doc.getString("inferenceSource") ?: "IN_CLOUD"
                 val ts = doc.getTimestamp("createdAt")
+
+                val source = try {
+                    HybridSource.valueOf(sourceStr)
+                } catch (_: Exception) {
+                    if (sourceStr == "ON_DEVICE") HybridSource.ON_DEVICE else HybridSource.IN_CLOUD
+                }
+
                 TranslationLine(
                     id = doc.id,
                     direction = if (dirStr == "reply") MessageDirection.REPLY else MessageDirection.LISTEN,
@@ -165,10 +174,11 @@ class FirestoreHistoryRepository {
                     translated = doc.getString("translated") ?: "",
                     srcLang = doc.getString("srcLang") ?: "",
                     tgtLang = doc.getString("tgtLang") ?: "",
-                    inferenceSource = if (sourceStr == "ON_DEVICE") HybridSource.ON_DEVICE else HybridSource.IN_CLOUD,
+                    inferenceSource = source,
                     latencyMs = doc.getLong("latencyMs") ?: 0L,
                     routeReason = doc.getString("routeReason") ?: "",
                     isOffline = doc.getBoolean("offline") ?: false,
+                    translationError = doc.getString("error"),
                     createdAt = ts?.toDate()?.time ?: System.currentTimeMillis()
                 )
             }

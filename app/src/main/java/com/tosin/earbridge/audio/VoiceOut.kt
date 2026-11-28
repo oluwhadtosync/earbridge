@@ -10,17 +10,24 @@ import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
+import com.tosin.earbridge.data.local.UserPreferencesRepository
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
-class VoiceOut(private val context: Context) : TextToSpeech.OnInitListener {
+class VoiceOut(
+    private val context: Context,
+    private val userPreferencesRepository: UserPreferencesRepository? = null
+) : TextToSpeech.OnInitListener {
     private val tag = "VoiceOut"
     private val scope = CoroutineScope(Dispatchers.Main)
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
@@ -43,11 +50,27 @@ class VoiceOut(private val context: Context) : TextToSpeech.OnInitListener {
     private val _lastNotice = MutableStateFlow<String?>(null)
     val lastNotice: StateFlow<String?> = _lastNotice.asStateFlow()
 
+    @Volatile
+    var isReplyModeActive: Boolean = false
+
     var onSpeechStart: (() -> Unit)? = null
     var onSpeechDone: (() -> Unit)? = null
 
+    // Track active file syntheses
+    private val synthCompletions = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+
     init {
         tts = TextToSpeech(context.applicationContext, this)
+
+        // Apply saved preferences on startup
+        if (userPreferencesRepository != null) {
+            scope.launch {
+                userPreferencesRepository.settingsFlow.collect { settings ->
+                    setSpeechRate(settings.speechRate)
+                    _captionOnlyMode.value = settings.captionOnlyMode
+                }
+            }
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -72,11 +95,13 @@ class VoiceOut(private val context: Context) : TextToSpeech.OnInitListener {
             }
 
             override fun onDone(utteranceId: String?) {
+                utteranceId?.let { synthCompletions.remove(it)?.complete(true) }
                 _isSpeaking.value = false
                 onSpeechDone?.invoke()
             }
 
             override fun onError(utteranceId: String?) {
+                utteranceId?.let { synthCompletions.remove(it)?.complete(false) }
                 _isSpeaking.value = false
                 onSpeechDone?.invoke()
             }
@@ -116,7 +141,6 @@ class VoiceOut(private val context: Context) : TextToSpeech.OnInitListener {
 
         if (availability < TextToSpeech.LANG_AVAILABLE) {
             _lastNotice.value = "No voice for $languageCode on this phone. Showing captions."
-            // Fallback: speak in English if Pidgin or unsupported
             if (languageCode == "pcm") {
                 tts?.language = Locale.ENGLISH
             } else {
@@ -137,7 +161,7 @@ class VoiceOut(private val context: Context) : TextToSpeech.OnInitListener {
     /**
      * Speaks the translated sentence in Reply mode (Me -> Them).
      * FORCED to play out loud through the phone's BUILT-IN SPEAKER,
-     * even when Bluetooth earbuds or headphones are connected!
+     * using AudioAttributes.USAGE_MEDIA + CONTENT_TYPE_SPEECH.
      */
     fun speakReplyAloud(text: String, languageCode: String) {
         if (_captionOnlyMode.value) return
@@ -152,30 +176,29 @@ class VoiceOut(private val context: Context) : TextToSpeech.OnInitListener {
         }
 
         scope.launch(Dispatchers.IO) {
+            val utteranceId = "reply_synth_${UUID.randomUUID()}"
+            val deferred = CompletableDeferred<Boolean>()
+            synthCompletions[utteranceId] = deferred
+
             try {
                 val tempAudioFile = File(context.cacheDir, "reply_${System.currentTimeMillis()}.wav")
-                val utteranceId = "reply_synth_${UUID.randomUUID()}"
                 val synthParams = Bundle()
 
                 val synthResult = tts?.synthesizeToFile(text, synthParams, tempAudioFile, utteranceId)
                 if (synthResult == TextToSpeech.SUCCESS) {
-                    // Wait briefly for file write
-                    var waitCount = 0
-                    while (!tempAudioFile.exists() && waitCount < 20) {
-                        kotlinx.coroutines.delay(50)
-                        waitCount++
-                    }
-
-                    if (tempAudioFile.exists() && tempAudioFile.length() > 0) {
+                    val completed = withTimeoutOrNull(4000L) { deferred.await() } ?: false
+                    if (completed && tempAudioFile.exists() && tempAudioFile.length() > 0) {
                         playThroughBuiltinSpeaker(tempAudioFile)
                     } else {
-                        // Fallback to normal speak if file synth was delayed
+                        synthCompletions.remove(utteranceId)
                         playNormalSpeakerFallback(text)
                     }
                 } else {
+                    synthCompletions.remove(utteranceId)
                     playNormalSpeakerFallback(text)
                 }
             } catch (e: Exception) {
+                synthCompletions.remove(utteranceId)
                 Log.e(tag, "Reply speak aloud error: ${e.message}", e)
                 playNormalSpeakerFallback(text)
             }
@@ -185,13 +208,14 @@ class VoiceOut(private val context: Context) : TextToSpeech.OnInitListener {
     private fun playThroughBuiltinSpeaker(file: File) {
         scope.launch(Dispatchers.Main) {
             _isSpeaking.value = true
+            isReplyModeActive = true
             onSpeechStart?.invoke()
 
             try {
                 val mediaPlayer = MediaPlayer().apply {
                     setAudioAttributes(
                         AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
                             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                             .build()
                     )
@@ -213,6 +237,7 @@ class VoiceOut(private val context: Context) : TextToSpeech.OnInitListener {
                     mp.release()
                     file.delete()
                     _isSpeaking.value = false
+                    isReplyModeActive = false
                     onSpeechDone?.invoke()
                 }
 
@@ -220,6 +245,7 @@ class VoiceOut(private val context: Context) : TextToSpeech.OnInitListener {
                     mp.release()
                     file.delete()
                     _isSpeaking.value = false
+                    isReplyModeActive = false
                     onSpeechDone?.invoke()
                     true
                 }
@@ -229,6 +255,7 @@ class VoiceOut(private val context: Context) : TextToSpeech.OnInitListener {
                 Log.w(tag, "MediaPlayer speaker playback error: ${e.message}")
                 file.delete()
                 _isSpeaking.value = false
+                isReplyModeActive = false
                 onSpeechDone?.invoke()
             }
         }
@@ -236,6 +263,7 @@ class VoiceOut(private val context: Context) : TextToSpeech.OnInitListener {
 
     private fun playNormalSpeakerFallback(text: String) {
         scope.launch(Dispatchers.Main) {
+            isReplyModeActive = true
             val utteranceId = UUID.randomUUID().toString()
             tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
         }
@@ -245,6 +273,7 @@ class VoiceOut(private val context: Context) : TextToSpeech.OnInitListener {
         try {
             tts?.stop()
             _isSpeaking.value = false
+            isReplyModeActive = false
         } catch (e: Exception) {
             Log.w(tag, "Error stopping TTS: ${e.message}")
         }

@@ -25,6 +25,7 @@ data class TranslationLine(
     val latencyMs: Long = 0L,
     val routeReason: String = "",
     val isOffline: Boolean = false,
+    val translationError: String? = null,
     val createdAt: Long = System.currentTimeMillis()
 )
 
