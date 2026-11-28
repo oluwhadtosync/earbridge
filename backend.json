@@ -1,0 +1,13 @@
+{
+  "auth": [
+    "anonymous"
+  ],
+  "firestore": true,
+  "rules": "firestore.rules",
+  "rulesSummary": [
+    "Users sign in anonymously and access only their own live translation sessions and history.",
+    "Unauthenticated clients cannot access or modify any session transcripts.",
+    "The app administrator (oluwhadtosync@gmail.com) has access for backend management."
+  ],
+  "serviceAccount": false
+}

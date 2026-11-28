@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Added by the phone app: lets the agent look at the preview on a hidden screen (allowEmbedded). Preview (debug) builds only, never the release. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <application>
+        <activity android:name=".MainActivity" android:allowEmbedded="true" tools:node="merge" />
+        <activity android:name="androidx.compose.ui.tooling.PreviewActivity" android:allowEmbedded="true" tools:node="merge" />
+    </application>
+</manifest>
