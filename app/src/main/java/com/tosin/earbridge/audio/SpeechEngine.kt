@@ -47,7 +47,7 @@ class SpeechEngine(
     private var isUsingOnDeviceRecognizer = false
     private var hasRetriedWithCloudForFatal = false
     private var downloadTriggeredLanguages = mutableSetOf<String>()
-    private var useSegmentedSession = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+    private var useSegmentedSession = false
 
     @Volatile
     private var isListeningEnabled = false
@@ -66,7 +66,7 @@ class SpeechEngine(
     private var oneShotTimeoutJob: Job? = null
 
     private var cachedBiasingStrings: List<String> = emptyList()
-    private var isEnhancedMicEnabled = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+    private var isEnhancedMicEnabled = false
     private var enhancedMicRejectedByRecognizer = false
     private var cleanMicSource: CleanMicSource? = null
 
@@ -78,6 +78,9 @@ class SpeechEngine(
 
     private val _finalUtterance = MutableSharedFlow<Utterance>(extraBufferCapacity = 10)
     val finalUtterance: SharedFlow<Utterance> = _finalUtterance.asSharedFlow()
+
+    private val _snackbarNotice = MutableSharedFlow<String>(extraBufferCapacity = 1)
+    val snackbarNotice: SharedFlow<String> = _snackbarNotice.asSharedFlow()
 
     private val _engineStatus = MutableStateFlow("Idle")
     val engineStatus: StateFlow<String> = _engineStatus.asStateFlow()
@@ -91,6 +94,7 @@ class SpeechEngine(
                 userPreferencesRepository.settingsFlow.collect { settings ->
                     cachedBiasingStrings = settings.biasingStrings
                     isEnhancedMicEnabled = settings.enhancedMic
+                    useSegmentedSession = settings.continuousRecognition
                 }
             }
         }
@@ -253,6 +257,7 @@ class SpeechEngine(
                     if (!callbackReceived) {
                         callbackReceived = true
                         try { checkRecognizer.destroy() } catch (_: Exception) {}
+                        delay(250)
                         onDeviceSupportCache[bcp47] = false
                         isUsingOnDeviceRecognizer = false
                         if (isListeningEnabled) {
@@ -274,35 +279,38 @@ class SpeechEngine(
                             if (callbackReceived) return
                             callbackReceived = true
                             timeoutJob.cancel()
-                            try { checkRecognizer.destroy() } catch (_: Exception) {}
 
-                            val installed = recognitionSupport.installedOnDeviceLanguages
-                            val supported = recognitionSupport.supportedOnDeviceLanguages
+                            scope.launch(Dispatchers.Main.immediate) {
+                                val installed = recognitionSupport.installedOnDeviceLanguages
+                                val supported = recognitionSupport.supportedOnDeviceLanguages
 
-                            val isInstalled = installed.any {
-                                it.equals(bcp47, ignoreCase = true) || it.startsWith(currentLanguageCode, ignoreCase = true)
-                            }
-                            val isSupported = supported.any {
-                                it.equals(bcp47, ignoreCase = true) || it.startsWith(currentLanguageCode, ignoreCase = true)
-                            }
-
-                            if (isSupported && !isInstalled && !downloadTriggeredLanguages.contains(bcp47)) {
-                                downloadTriggeredLanguages.add(bcp47)
-                                try {
-                                    val triggerRec = SpeechRecognizer.createSpeechRecognizer(context)
-                                    triggerRec.triggerModelDownload(checkIntent)
-                                    triggerRec.destroy()
-                                    Log.i(tag, "Triggered model download for $bcp47")
-                                } catch (e: Exception) {
-                                    Log.w(tag, "Trigger model download warning: ${e.message}")
+                                val isInstalled = installed.any {
+                                    it.equals(bcp47, ignoreCase = true) || it.startsWith(currentLanguageCode, ignoreCase = true)
                                 }
-                            }
+                                val isSupported = supported.any {
+                                    it.equals(bcp47, ignoreCase = true) || it.startsWith(currentLanguageCode, ignoreCase = true)
+                                }
 
-                            val installedResult = isInstalled && !hasRetriedWithCloudForFatal
-                            onDeviceSupportCache[bcp47] = installedResult
-                            isUsingOnDeviceRecognizer = installedResult
-                            if (isListeningEnabled) {
-                                recreateRecognizerAndStart()
+                                if (isSupported && !isInstalled && !downloadTriggeredLanguages.contains(bcp47)) {
+                                    downloadTriggeredLanguages.add(bcp47)
+                                    delay(300)
+                                    try {
+                                        checkRecognizer.triggerModelDownload(checkIntent)
+                                        Log.i(tag, "Triggered model download on checkRecognizer for $bcp47")
+                                    } catch (e: Exception) {
+                                        Log.w(tag, "Trigger model download warning: ${e.message}")
+                                    }
+                                }
+
+                                try { checkRecognizer.destroy() } catch (_: Exception) {}
+                                delay(250)
+
+                                val installedResult = isInstalled && !hasRetriedWithCloudForFatal
+                                onDeviceSupportCache[bcp47] = installedResult
+                                isUsingOnDeviceRecognizer = installedResult
+                                if (isListeningEnabled) {
+                                    recreateRecognizerAndStart()
+                                }
                             }
                         }
 
@@ -310,12 +318,16 @@ class SpeechEngine(
                             if (callbackReceived) return
                             callbackReceived = true
                             timeoutJob.cancel()
-                            try { checkRecognizer.destroy() } catch (_: Exception) {}
 
-                            onDeviceSupportCache[bcp47] = false
-                            isUsingOnDeviceRecognizer = false
-                            if (isListeningEnabled) {
-                                recreateRecognizerAndStart()
+                            scope.launch(Dispatchers.Main.immediate) {
+                                try { checkRecognizer.destroy() } catch (_: Exception) {}
+                                delay(250)
+
+                                onDeviceSupportCache[bcp47] = false
+                                isUsingOnDeviceRecognizer = false
+                                if (isListeningEnabled) {
+                                    recreateRecognizerAndStart()
+                                }
                             }
                         }
                     }
@@ -428,6 +440,7 @@ class SpeechEngine(
     private fun createListener(generation: Long): RecognitionListener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
             if (generation != currentActiveGeneration) return
+            consecutiveTransientFailures = 0
             _engineStatus.value = "Ready for speech"
         }
 
@@ -451,13 +464,6 @@ class SpeechEngine(
             if (generation != currentActiveGeneration) return
             val bcp47 = SpeechEngineUtils.toBcp47(currentLanguageCode)
             Log.w(tag, "Speech recognition error: $error on generation $generation")
-
-            // If segmented session caused an error on this device, fall back to normal loop
-            if (useSegmentedSession) {
-                Log.w(tag, "Segmented session failed ($error), falling back to standard restart loop")
-                useSegmentedSession = false
-            }
-
             handleFailure(error, bcp47)
         }
 
@@ -504,6 +510,14 @@ class SpeechEngine(
         if (recognizedText.isNotBlank()) {
             if (SpeechEngineUtils.shouldDropUtterance(recognizedText, confidence)) {
                 Log.d(tag, "Dropped utterance: '$recognizedText' (confidence=$confidence)")
+                val prevStatus = _engineStatus.value
+                _engineStatus.value = "Ignored low-confidence: '$recognizedText'"
+                scope.launch {
+                    delay(2000)
+                    if (_engineStatus.value == "Ignored low-confidence: '$recognizedText'") {
+                        _engineStatus.value = if (isListeningEnabled) "Ready for speech" else prevStatus
+                    }
+                }
             } else {
                 Log.i(tag, "Accepted final utterance: $recognizedText")
                 _partialText.value = ""
@@ -533,14 +547,36 @@ class SpeechEngine(
     }
 
     private fun handleFailure(errorCode: Int, languageTag: String) {
-        // If recognizer rejected EXTRA_AUDIO_SOURCE, fall back to normal mic automatically
-        if (cleanMicSource != null) {
-            Log.w(tag, "Speech recognizer rejected EXTRA_AUDIO_SOURCE ($errorCode). Falling back to normal mic automatically.")
+        // If cleanMicSource rejected or failed, turn off flag, show notice, and recreate recognizer
+        if (cleanMicSource != null || (isEnhancedMicEnabled && !enhancedMicRejectedByRecognizer)) {
+            Log.w(tag, "CleanMicSource error/rejection ($errorCode). Falling back to normal mic.")
             enhancedMicRejectedByRecognizer = true
+            isEnhancedMicEnabled = false
             cleanMicSource?.stop()
             cleanMicSource = null
+            if (userPreferencesRepository != null) {
+                scope.launch {
+                    userPreferencesRepository.updateEnhancedMic(false)
+                }
+            }
+            _snackbarNotice.tryEmit("Noise-reduction mic not supported on this phone — using normal mic")
             if (isListeningEnabled && !isPausedForPlayback) {
-                startListeningSession()
+                recreateRecognizerAndStart()
+                return
+            }
+        }
+
+        // If segmented session caused an error on this device, turn off flag and recreate recognizer
+        if (useSegmentedSession) {
+            Log.w(tag, "Continuous recognition (segmented session) failed ($errorCode). Disabling and recreating recognizer.")
+            useSegmentedSession = false
+            if (userPreferencesRepository != null) {
+                scope.launch {
+                    userPreferencesRepository.updateContinuousRecognition(false)
+                }
+            }
+            if (isListeningEnabled && !isPausedForPlayback) {
+                recreateRecognizerAndStart()
                 return
             }
         }
@@ -583,7 +619,12 @@ class SpeechEngine(
                 restartJob = scope.launch(Dispatchers.Main.immediate) {
                     delay(backoffMs)
                     if (isListeningEnabled && !isPausedForPlayback) {
-                        startListeningSession()
+                        // On ERROR_SERVER_DISCONNECTED (11), ERROR_CLIENT (5) or ERROR_RECOGNIZER_BUSY (8): never reuse instance
+                        if (errorCode == 11 || errorCode == SpeechRecognizer.ERROR_CLIENT || errorCode == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) {
+                            recreateRecognizerAndStart()
+                        } else {
+                            startListeningSession()
+                        }
                     }
                 }
             }

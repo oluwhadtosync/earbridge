@@ -106,6 +106,11 @@ class HomeViewModel(
         // Hook into VoiceOut reply playback completion
         container.voiceOut.onReplyPlaybackDone = {
             viewModelScope.launch {
+                val lastReplyIndex = currentSessionLines.indexOfLast { it.direction == MessageDirection.REPLY }
+                if (lastReplyIndex != -1) {
+                    val current = currentSessionLines[lastReplyIndex]
+                    currentSessionLines[lastReplyIndex] = current.copy(isSpokenAloud = true)
+                }
                 if (_replyState.value is ReplyState.Speaking) {
                     _replyState.value = ReplyState.Idle
                     if (wasListeningBeforeReply) {
@@ -158,6 +163,11 @@ class HomeViewModel(
                     return@withLock
                 }
 
+                val hasVoice = container.voiceOut.hasVoice(tgt.code)
+                val voiceNoticeText = if (!hasVoice) {
+                    "No ${tgt.name} voice on this phone — showing text"
+                } else null
+
                 val line = TranslationLine(
                     direction = direction,
                     original = utterance.text,
@@ -168,18 +178,24 @@ class HomeViewModel(
                     latencyMs = result.latencyMs,
                     routeReason = result.reason,
                     isOffline = result.isOffline,
-                    translationError = result.error
+                    translationError = result.error,
+                    voiceNotice = voiceNoticeText,
+                    isSpokenAloud = false
                 )
                 currentSessionLines.add(line)
 
-                // Persist line to Firestore
-                container.historyRepository.addLineToSession(currentSessionId, line)
-
-                // If translation failed, do NOT speak untranslated text with TTS
+                // Speak immediately before any remote persistence
                 if (result.error == null) {
                     if (isReply) {
-                        _replyState.value = ReplyState.Speaking(result.translatedText)
-                        container.voiceOut.speakReplyAloud(result.translatedText, tgt.code)
+                        if (!hasVoice) {
+                            _replyState.value = ReplyState.Idle
+                            if (wasListeningBeforeReply) {
+                                container.speechEngine.startListening(_srcLanguage.value.code, MessageDirection.LISTEN)
+                            }
+                        } else {
+                            _replyState.value = ReplyState.Speaking(result.translatedText)
+                            container.voiceOut.speakReplyAloud(result.translatedText, tgt.code)
+                        }
                     } else {
                         container.voiceOut.speakListen(result.translatedText, tgt.code)
                     }
@@ -191,6 +207,12 @@ class HomeViewModel(
                             container.speechEngine.startListening(_srcLanguage.value.code, MessageDirection.LISTEN)
                         }
                     }
+                }
+
+                // Persist line to Firestore in background outside the mutex
+                val sid = currentSessionId
+                viewModelScope.launch {
+                    container.historyRepository.addLineToSession(sid, line)
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t

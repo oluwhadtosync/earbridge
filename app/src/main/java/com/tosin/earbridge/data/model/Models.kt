@@ -32,6 +32,8 @@ data class TranslationLine(
     val routeReason: String = "",
     val isOffline: Boolean = false,
     val translationError: String? = null,
+    val voiceNotice: String? = null,
+    val isSpokenAloud: Boolean = false,
     val createdAt: Long = System.currentTimeMillis()
 )
 

@@ -20,7 +20,8 @@ data class UserSettings(
     val keepScreenOn: Boolean = true,
     val routingPolicyOverride: String? = null, // null / "remote" means use Remote Config. Otherwise "prefer_device" or "prefer_cloud"
     val pauseOnEarbuds: Boolean = false,
-    val enhancedMic: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU,
+    val enhancedMic: Boolean = false,
+    val continuousRecognition: Boolean = false,
     val biasingStrings: List<String> = emptyList(),
     val privacyGuardEnabled: Boolean = true,
     val onboardingCompleted: Boolean = false
@@ -35,6 +36,7 @@ class UserPreferencesRepository(private val context: Context) {
     private val keyRoutingPolicy = stringPreferencesKey("routing_policy_override")
     private val keyPauseOnEarbuds = booleanPreferencesKey("pause_on_earbuds")
     private val keyEnhancedMic = booleanPreferencesKey("enhanced_mic")
+    private val keyContinuousRecognition = booleanPreferencesKey("continuous_recognition")
     private val keyBiasingStrings = stringPreferencesKey("biasing_strings")
     private val keyPrivacyGuard = booleanPreferencesKey("privacy_guard_enabled")
     private val keyOnboardingDone = booleanPreferencesKey("onboarding_completed")
@@ -47,7 +49,6 @@ class UserPreferencesRepository(private val context: Context) {
             rawRouting
         }
 
-        val defaultEnhanced = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
         val rawBiasing = prefs[keyBiasingStrings] ?: ""
         val biasingList = if (rawBiasing.isNotBlank()) {
             rawBiasing.split(",").map { it.trim() }.filter { it.isNotBlank() }
@@ -63,7 +64,8 @@ class UserPreferencesRepository(private val context: Context) {
             keepScreenOn = prefs[keyKeepScreenOn] ?: true,
             routingPolicyOverride = effectiveRouting,
             pauseOnEarbuds = prefs[keyPauseOnEarbuds] ?: false,
-            enhancedMic = prefs[keyEnhancedMic] ?: defaultEnhanced,
+            enhancedMic = prefs[keyEnhancedMic] ?: false,
+            continuousRecognition = prefs[keyContinuousRecognition] ?: false,
             biasingStrings = biasingList,
             privacyGuardEnabled = prefs[keyPrivacyGuard] ?: true,
             onboardingCompleted = prefs[keyOnboardingDone] ?: false
@@ -114,6 +116,12 @@ class UserPreferencesRepository(private val context: Context) {
     suspend fun updateEnhancedMic(enabled: Boolean) {
         context.dataStore.edit { prefs ->
             prefs[keyEnhancedMic] = enabled
+        }
+    }
+
+    suspend fun updateContinuousRecognition(enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[keyContinuousRecognition] = enabled
         }
     }
 

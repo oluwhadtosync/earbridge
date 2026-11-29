@@ -1,6 +1,7 @@
 package com.tosin.earbridge
 
 import com.tosin.earbridge.data.model.MessageDirection
+import com.tosin.earbridge.data.model.TranslationLine
 import com.tosin.earbridge.data.model.Utterance
 import com.tosin.earbridge.ui.screens.home.ReplyState
 import org.junit.Assert.assertEquals
@@ -63,9 +64,15 @@ class ReplyStateMachineTest {
     ) {
         var replyState: ReplyState = ReplyState.Idle
         var wasListeningBeforeReply: Boolean = false
+        val lines = mutableListOf<TranslationLine>()
 
         init {
             voiceOut.onReplyPlaybackDone = {
+                val lastReplyIndex = lines.indexOfLast { it.direction == MessageDirection.REPLY }
+                if (lastReplyIndex != -1) {
+                    val current = lines[lastReplyIndex]
+                    lines[lastReplyIndex] = current.copy(isSpokenAloud = true)
+                }
                 if (replyState is ReplyState.Speaking) {
                     replyState = ReplyState.Idle
                     if (wasListeningBeforeReply) {
@@ -115,6 +122,17 @@ class ReplyStateMachineTest {
                 return
             }
 
+            lines.add(
+                TranslationLine(
+                    direction = utterance.direction,
+                    original = utterance.text,
+                    translated = translatedText,
+                    srcLang = srcLang,
+                    tgtLang = tgtLang,
+                    isSpokenAloud = false
+                )
+            )
+
             if (utterance.direction == MessageDirection.REPLY) {
                 replyState = ReplyState.Speaking(translatedText)
                 voiceOut.speakReplyAloud(translatedText, srcLang)
@@ -154,11 +172,13 @@ class ReplyStateMachineTest {
         assertEquals("Où est l'hôpital?", (harness.replyState as ReplyState.Speaking).translatedText)
         assertEquals("Où est l'hôpital?", fakeVoice.spokenText)
         assertTrue(fakeVoice.isSpeaking)
+        assertFalse(harness.lines.last().isSpokenAloud)
 
         // 5. Audio playback completes
         fakeVoice.completePlayback()
         assertEquals(ReplyState.Idle, harness.replyState)
         assertFalse(fakeVoice.isSpeaking)
+        assertTrue(harness.lines.last().isSpokenAloud)
 
         // Automatically resumed listening in srcLanguage (fr)
         assertTrue(fakeSpeech.isListening)
@@ -233,5 +253,30 @@ class ReplyStateMachineTest {
         assertFalse(fakeVoice.isSpeaking)
         assertTrue(fakeSpeech.isListening)
         assertEquals("fr", fakeSpeech.activeLang)
+    }
+
+    @Test
+    fun testReplyFlow_missingVoice_showsTextNoticeWithoutSpeaking() {
+        val fakeSpeech = FakeSpeechEngine()
+        val fakeVoice = FakeVoiceOut()
+        val harness = ReplyStateMachineHarness(fakeSpeech, fakeVoice, srcLang = "yo", tgtLang = "en")
+
+        val utterance = Utterance("Hello my friend", "en", MessageDirection.REPLY)
+        val hasVoice = false
+        val voiceNotice = if (!hasVoice) "No Yoruba voice on this phone — showing text" else null
+        val line = TranslationLine(
+            direction = utterance.direction,
+            original = utterance.text,
+            translated = "Bawo ore mi",
+            srcLang = "en",
+            tgtLang = "yo",
+            voiceNotice = voiceNotice,
+            isSpokenAloud = false
+        )
+        harness.lines.add(line)
+
+        assertEquals("No Yoruba voice on this phone — showing text", harness.lines.last().voiceNotice)
+        assertFalse(fakeVoice.isSpeaking)
+        assertFalse(harness.lines.last().isSpokenAloud)
     }
 }

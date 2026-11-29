@@ -26,7 +26,9 @@ import java.util.concurrent.ConcurrentHashMap
 
 class VoiceOut(
     private val context: Context,
-    private val userPreferencesRepository: UserPreferencesRepository? = null
+    private val userPreferencesRepository: UserPreferencesRepository? = null,
+    var speechEngine: SpeechEngine? = null,
+    var audioRouteMonitor: AudioRouteMonitor? = null
 ) : TextToSpeech.OnInitListener {
     private val tag = "VoiceOut"
     private val scope = CoroutineScope(Dispatchers.Main)
@@ -34,6 +36,11 @@ class VoiceOut(
 
     private var tts: TextToSpeech? = null
     private var isTtsInitialized = false
+
+    private data class QueuedSpeech(val text: String, val languageCode: String, val isReply: Boolean)
+    private val pendingQueue = mutableListOf<QueuedSpeech>()
+
+    var pauseOnEarbudsSetting: Boolean = false
 
     private val _isVoiceReady = MutableStateFlow(false)
     val isVoiceReady: StateFlow<Boolean> = _isVoiceReady.asStateFlow()
@@ -69,6 +76,7 @@ class VoiceOut(
                 userPreferencesRepository.settingsFlow.collect { settings ->
                     setSpeechRate(settings.speechRate)
                     _captionOnlyMode.value = settings.captionOnlyMode
+                    pauseOnEarbudsSetting = settings.pauseOnEarbuds
                 }
             }
         }
@@ -81,10 +89,29 @@ class VoiceOut(
             _isVoiceReady.value = true
             tts?.setSpeechRate(_speechRate.value)
             setupProgressListener()
-            Log.i(tag, "TextToSpeech successfully initialized.")
+            Log.i(tag, "TextToSpeech successfully initialized. Draining ${pendingQueue.size} queued items.")
+            val queueCopy = ArrayList(pendingQueue)
+            pendingQueue.clear()
+            for (item in queueCopy) {
+                if (item.isReply) {
+                    speakReplyAloud(item.text, item.languageCode)
+                } else {
+                    speakListen(item.text, item.languageCode)
+                }
+            }
         } else {
             Log.e(tag, "TextToSpeech initialization failed with status $status")
             _isVoiceReady.value = false
+            _lastNotice.value = "Not spoken: TTS initialization failed"
+            pendingQueue.clear()
+        }
+    }
+
+    fun pauseMicIfSpeakerOrReply(isReply: Boolean) {
+        val isEarbuds = audioRouteMonitor?.isEarbudsConnected() ?: false
+        val shouldPause = !isEarbuds || isReply || pauseOnEarbudsSetting
+        if (shouldPause) {
+            speechEngine?.pauseForPlayback()
         }
     }
 
@@ -108,6 +135,7 @@ class VoiceOut(
                 val wasReply = isReplyModeActive
                 isReplyModeActive = false
                 _isSpeaking.value = false
+                speechEngine?.resumeAfterPlayback()
                 onSpeechDone?.invoke()
                 if (wasReply) {
                     onReplyPlaybackDone?.invoke()
@@ -122,6 +150,7 @@ class VoiceOut(
                 val wasReply = isReplyModeActive
                 isReplyModeActive = false
                 _isSpeaking.value = false
+                speechEngine?.resumeAfterPlayback()
                 onSpeechDone?.invoke()
                 if (wasReply) {
                     onReplyPlaybackDone?.invoke()
@@ -155,23 +184,41 @@ class VoiceOut(
      * Audio routes automatically to connected earbuds/headphones, or phone speaker if no earbuds.
      */
     fun speakListen(text: String, languageCode: String) {
-        if (_captionOnlyMode.value) return
-        if (!isTtsInitialized || tts == null) return
+        if (text.isBlank()) {
+            _lastNotice.value = "Not spoken: empty text"
+            return
+        }
+        if (_captionOnlyMode.value) {
+            Log.i(tag, "speakListen skipped: caption mode")
+            _lastNotice.value = "Not spoken: caption mode active"
+            return
+        }
+        if (!isTtsInitialized || tts == null) {
+            Log.i(tag, "TTS not ready yet; queuing listen speech: '$text'")
+            _lastNotice.value = "Not spoken: TTS initializing…"
+            pendingQueue.add(QueuedSpeech(text, languageCode, isReply = false))
+            return
+        }
 
         val locale = getLocaleForCode(languageCode)
         val availability = tts?.isLanguageAvailable(locale) ?: TextToSpeech.LANG_NOT_SUPPORTED
 
         if (availability < TextToSpeech.LANG_AVAILABLE) {
-            _lastNotice.value = "No voice for $languageCode on this phone. Showing captions."
             if (languageCode == "pcm") {
                 tts?.language = Locale.ENGLISH
+                _lastNotice.value = null
             } else {
+                Log.w(tag, "speakListen skipped: no voice for $languageCode")
+                _lastNotice.value = "Not spoken: no $languageCode voice on this phone"
                 return
             }
         } else {
             tts?.language = locale
             _lastNotice.value = null
         }
+
+        // Call speechEngine.pauseForPlayback() synchronously BEFORE tts.speak if not using earbuds or setting requires pause
+        pauseMicIfSpeakerOrReply(isReply = false)
 
         val utteranceId = UUID.randomUUID().toString()
         val params = Bundle().apply {
@@ -180,14 +227,43 @@ class VoiceOut(
         tts?.speak(text, TextToSpeech.QUEUE_ADD, params, utteranceId)
     }
 
+    fun hasVoice(languageCode: String): Boolean {
+        if (isTtsInitialized && tts != null) {
+            val locale = getLocaleForCode(languageCode)
+            val availability = tts?.isLanguageAvailable(locale) ?: TextToSpeech.LANG_NOT_SUPPORTED
+            return availability >= TextToSpeech.LANG_AVAILABLE
+        }
+        val code = languageCode.lowercase().substringBefore("-").substringBefore("_")
+        val lowResourceWithoutVoice = setOf("yo", "ha", "ig", "pcm")
+        return code !in lowResourceWithoutVoice
+    }
+
     /**
      * Speaks the translated sentence in Reply mode (Me -> Them).
      * FORCED to play out loud through the phone's BUILT-IN SPEAKER,
      * using AudioAttributes.USAGE_MEDIA + CONTENT_TYPE_SPEECH.
      */
     fun speakReplyAloud(text: String, languageCode: String) {
-        if (_captionOnlyMode.value) return
-        if (!isTtsInitialized || tts == null) return
+        if (text.isBlank()) return
+        if (_captionOnlyMode.value) {
+            _lastNotice.value = "Not spoken: caption mode active"
+            onReplyPlaybackDone?.invoke()
+            return
+        }
+        if (!hasVoice(languageCode)) {
+            Log.w(tag, "No $languageCode voice on this phone — showing text")
+            _lastNotice.value = "No $languageCode voice on this phone — showing text"
+            onReplyPlaybackDone?.invoke()
+            return
+        }
+        if (!isTtsInitialized || tts == null) {
+            Log.i(tag, "TTS not ready yet; queuing reply speech: '$text'")
+            pendingQueue.add(QueuedSpeech(text, languageCode, isReply = true))
+            return
+        }
+
+        // Call speechEngine.pauseForPlayback() synchronously BEFORE synthesize/play in reply mode
+        pauseMicIfSpeakerOrReply(isReply = true)
 
         val locale = getLocaleForCode(languageCode)
         val availability = tts?.isLanguageAvailable(locale) ?: TextToSpeech.LANG_NOT_SUPPORTED
@@ -260,6 +336,7 @@ class VoiceOut(
                     file.delete()
                     _isSpeaking.value = false
                     isReplyModeActive = false
+                    speechEngine?.resumeAfterPlayback()
                     onSpeechDone?.invoke()
                     onReplyPlaybackDone?.invoke()
                 }
@@ -269,6 +346,7 @@ class VoiceOut(
                     file.delete()
                     _isSpeaking.value = false
                     isReplyModeActive = false
+                    speechEngine?.resumeAfterPlayback()
                     onSpeechDone?.invoke()
                     onReplyPlaybackDone?.invoke()
                     true
@@ -280,6 +358,7 @@ class VoiceOut(
                 file.delete()
                 _isSpeaking.value = false
                 isReplyModeActive = false
+                speechEngine?.resumeAfterPlayback()
                 onSpeechDone?.invoke()
                 onReplyPlaybackDone?.invoke()
             }
@@ -289,6 +368,7 @@ class VoiceOut(
     private fun playNormalSpeakerFallback(text: String) {
         scope.launch(Dispatchers.Main) {
             isReplyModeActive = true
+            pauseMicIfSpeakerOrReply(isReply = true)
             val utteranceId = UUID.randomUUID().toString()
             tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
         }

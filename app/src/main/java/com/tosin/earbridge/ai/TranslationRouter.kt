@@ -112,6 +112,7 @@ class TranslationRouter(
 
     private var cachedModels: ModelsHolder? = null
     private var cachedCloudModelName: String = ""
+    private val modelsWithoutThinking = mutableSetOf<String>()
 
     companion object {
         val LOW_RESOURCE_LANGS = setOf("yo", "ha", "ig", "pcm", "sw")
@@ -168,10 +169,12 @@ class TranslationRouter(
             val isPairSupported = validatedLangs.any { it.equals(srcClean, ignoreCase = true) } &&
                     validatedLangs.any { it.equals(tgtClean, ignoreCase = true) }
 
-            return if (isPairSupported && onDeviceStatus == "AVAILABLE") {
-                RoutingDecision(SelectedModelType.DEVICE_FIRST, "On-device · Nano · private")
-            } else if (isPairSupported) {
-                RoutingDecision(SelectedModelType.DEVICE_FIRST, "On-device · Nano · private")
+            return if (isPairSupported) {
+                if (onDeviceStatus == "AVAILABLE") {
+                    RoutingDecision(SelectedModelType.DEVICE_FIRST, "On-device · Nano · private")
+                } else {
+                    RoutingDecision(SelectedModelType.DEVICE_FIRST, "Trying on-device…")
+                }
             } else {
                 RoutingDecision(SelectedModelType.CLOUD_FIRST, "cloud: language not supported on-device")
             }
@@ -235,10 +238,13 @@ class TranslationRouter(
             useLimitedUseAppCheckTokens = true
         )
 
+        val supportsThinking = cloudModel !in modelsWithoutThinking
         val genConfig = generationConfig {
             maxOutputTokens = 256
-            thinkingConfig = thinkingConfig {
-                thinkingLevel = ThinkingLevel.MINIMAL
+            if (supportsThinking) {
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = ThinkingLevel.MINIMAL
+                }
             }
         }
 
@@ -431,14 +437,19 @@ class TranslationRouter(
         var attempts = 0
         var backoffMs = 300L
         var lastError: Throwable? = null
+        var currentSelectedModel = selectedModel
 
         while (attempts < 3) {
             try {
                 val fullResponseBuilder = StringBuilder()
-                val stream = selectedModel.generateContentStream(prompt)
+                var lastInferenceSource: InferenceSource? = null
+                val stream = currentSelectedModel.generateContentStream(prompt)
                 stream.collect { chunk ->
                     val chunkText = chunk.text ?: ""
                     fullResponseBuilder.append(chunkText)
+                    chunk.inferenceSource?.let {
+                        lastInferenceSource = it
+                    }
                 }
 
                 val rawOutput = fullResponseBuilder.toString()
@@ -451,10 +462,19 @@ class TranslationRouter(
 
                 val latency = System.currentTimeMillis() - startTime
 
-                val source = if (decision.modelType == SelectedModelType.DEVICE_ONLY || decision.modelType == SelectedModelType.DEVICE_FIRST) {
-                    HybridSource.ON_DEVICE
-                } else {
-                    HybridSource.IN_CLOUD
+                val source = when (lastInferenceSource) {
+                    InferenceSource.ON_DEVICE -> HybridSource.ON_DEVICE
+                    InferenceSource.IN_CLOUD -> HybridSource.IN_CLOUD
+                    else -> when (decision.modelType) {
+                        SelectedModelType.DEVICE_ONLY -> HybridSource.ON_DEVICE
+                        SelectedModelType.DEVICE_FIRST -> HybridSource.ON_DEVICE
+                        SelectedModelType.CLOUD_FIRST -> HybridSource.IN_CLOUD
+                    }
+                }
+
+                var finalReason = chosenReason
+                if (decision.modelType == SelectedModelType.DEVICE_FIRST && source == HybridSource.IN_CLOUD) {
+                    finalReason = "Cloud · fallback (Nano unavailable/busy)"
                 }
 
                 updateTelemetry(source, latency)
@@ -463,7 +483,7 @@ class TranslationRouter(
                     translatedText = cleanOutput,
                     source = source,
                     latencyMs = latency,
-                    reason = chosenReason,
+                    reason = finalReason,
                     isOffline = !online
                 )
             } catch (t: Throwable) {
@@ -473,6 +493,20 @@ class TranslationRouter(
                 lastError = t
                 val msg = t.message ?: ""
                 Log.w(tag, "Inference attempt ${attempts + 1} error: $msg")
+
+                val currentCloudModel = remoteConfigManager.configValues.value.cloudModelName
+                if (msg.contains("thinking", ignoreCase = true) && currentCloudModel !in modelsWithoutThinking) {
+                    Log.w(tag, "ThinkingConfig rejected by $currentCloudModel, retrying without thinking: $msg")
+                    modelsWithoutThinking.add(currentCloudModel)
+                    cachedModels = null
+                    val refreshed = getModels()
+                    currentSelectedModel = when (decision.modelType) {
+                        SelectedModelType.DEVICE_ONLY -> refreshed.deviceOnly
+                        SelectedModelType.DEVICE_FIRST -> refreshed.deviceFirst
+                        SelectedModelType.CLOUD_FIRST -> refreshed.cloudFirst
+                    }
+                    continue
+                }
 
                 if (msg.contains("PER_APP_BATTERY_USE_QUOTA_EXCEEDED", ignoreCase = true)) {
                     quotaExceededSessionOverride = true
@@ -509,9 +543,11 @@ class TranslationRouter(
             try {
                 Log.i(tag, "Falling back from deviceFirst to cloudFirst model...")
                 val fallbackResponseBuilder = StringBuilder()
-                val stream = models.cloudFirst.generateContentStream(prompt)
+                var fallbackInferenceSource: InferenceSource? = null
+                val stream = getModels().cloudFirst.generateContentStream(prompt)
                 stream.collect { chunk ->
                     fallbackResponseBuilder.append(chunk.text ?: "")
+                    chunk.inferenceSource?.let { fallbackInferenceSource = it }
                 }
                 val rawOutput = fallbackResponseBuilder.toString()
                 var cleanOutput = PromptBuilder.cleanTranslationOutput(rawOutput)
@@ -521,19 +557,52 @@ class TranslationRouter(
                 }
 
                 val latency = System.currentTimeMillis() - startTime
-                val source = HybridSource.IN_CLOUD
+                val source = when (fallbackInferenceSource) {
+                    InferenceSource.ON_DEVICE -> HybridSource.ON_DEVICE
+                    else -> HybridSource.IN_CLOUD
+                }
                 updateTelemetry(source, latency)
 
                 return@withContext TranslationResult(
                     translatedText = cleanOutput,
                     source = source,
                     latencyMs = latency,
-                    reason = "$chosenReason (recovered via Cloud fallback)",
+                    reason = "Cloud · fallback (Nano unavailable/busy)",
                     isOffline = false
                 )
             } catch (fallbackError: Throwable) {
                 if (fallbackError is CancellationException) {
                     throw fallbackError
+                }
+                val fbMsg = fallbackError.message ?: ""
+                val currentCloudModel = remoteConfigManager.configValues.value.cloudModelName
+                if (fbMsg.contains("thinking", ignoreCase = true) && currentCloudModel !in modelsWithoutThinking) {
+                    try {
+                        Log.w(tag, "Fallback cloud inference rejected thinkingConfig, retrying without thinking")
+                        modelsWithoutThinking.add(currentCloudModel)
+                        cachedModels = null
+                        val retryResponseBuilder = StringBuilder()
+                        val retryStream = getModels().cloudFirst.generateContentStream(prompt)
+                        retryStream.collect { chunk ->
+                            retryResponseBuilder.append(chunk.text ?: "")
+                        }
+                        val rawOutput = retryResponseBuilder.toString()
+                        var cleanOutput = PromptBuilder.cleanTranslationOutput(rawOutput)
+                        if (isRedacted && redactedPayload != null && redactedPayload.replacements.isNotEmpty()) {
+                            cleanOutput = restoreSpansLocally(cleanOutput, redactedPayload.replacements)
+                        }
+                        val latency = System.currentTimeMillis() - startTime
+                        updateTelemetry(HybridSource.IN_CLOUD, latency)
+                        return@withContext TranslationResult(
+                            translatedText = cleanOutput,
+                            source = HybridSource.IN_CLOUD,
+                            latencyMs = latency,
+                            reason = "Cloud · fallback (Nano unavailable/busy)",
+                            isOffline = false
+                        )
+                    } catch (e2: Exception) {
+                        Log.e(tag, "Retry without thinking in fallback failed: ${e2.message}")
+                    }
                 }
                 Log.e(tag, "Fallback cloud inference failed: ${fallbackError.message}")
             }

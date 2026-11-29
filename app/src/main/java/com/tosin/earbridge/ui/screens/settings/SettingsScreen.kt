@@ -200,14 +200,14 @@ fun SettingsScreen(
 
                     Spacer(modifier = Modifier.height(12.dp))
 
-                    // Enhanced mic (noise reduction) feature flag
+                    // Experimental: noise-reduction mic feature flag
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Enhanced mic (noise reduction)", fontWeight = FontWeight.SemiBold)
+                            Text("Experimental: noise-reduction mic", fontWeight = FontWeight.SemiBold)
                             Text(
                                 "Hardware acoustic echo canceler, noise suppressor & energy VAD pipe (API 33+)",
                                 style = MaterialTheme.typography.labelSmall,
@@ -219,6 +219,32 @@ fun SettingsScreen(
                             onCheckedChange = { checked ->
                                 scope.launch {
                                     container.userPreferencesRepository.updateEnhancedMic(checked)
+                                }
+                            }
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    // Experimental: continuous recognition feature flag
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Experimental: continuous recognition", fontWeight = FontWeight.SemiBold)
+                            Text(
+                                "Segmented recognition session on supported engines (API 33+)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = settings.continuousRecognition,
+                            onCheckedChange = { checked ->
+                                scope.launch {
+                                    container.userPreferencesRepository.updateContinuousRecognition(checked)
                                 }
                             }
                         )

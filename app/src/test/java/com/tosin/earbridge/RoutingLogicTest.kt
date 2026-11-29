@@ -42,6 +42,21 @@ class RoutingLogicTest {
     }
 
     @Test
+    fun testRouting_whenCheckingAndSupportedPair_routesToDeviceFirstWithTryingReason() {
+        val decision = TranslationRouter.decideRouting(
+            isOnline = true,
+            policy = "smart",
+            srcLang = "en",
+            tgtLang = "fr",
+            validatedLangs = listOf("en", "fr", "es", "de", "pt", "ko", "zh", "hi", "ar"),
+            onDeviceStatus = "CHECKING",
+            quotaExceeded = false
+        )
+        assertEquals(SelectedModelType.DEVICE_FIRST, decision.modelType)
+        assertEquals("Trying on-device…", decision.reason)
+    }
+
+    @Test
     fun testRouting_lowResourceLanguages_routeToCloud() {
         val lowResourceLangs = listOf("yo", "ha", "ig", "pcm", "sw")
         for (lang in lowResourceLangs) {
@@ -206,10 +221,16 @@ class RoutingLogicTest {
         assertTrue(SpeechEngineUtils.shouldDropUtterance("", 0.9f))
         assertTrue(SpeechEngineUtils.shouldDropUtterance(" ", null))
 
-        // Drop confidence < 0.4
-        assertTrue(SpeechEngineUtils.shouldDropUtterance("Hello world", 0.35f))
-        assertFalse(SpeechEngineUtils.shouldDropUtterance("Hello world", 0.45f))
+        // Confidence < 0.15 on 1-2 words dropped
+        assertTrue(SpeechEngineUtils.shouldDropUtterance("Hello world", 0.10f))
+        assertFalse(SpeechEngineUtils.shouldDropUtterance("Hello world", 0.20f))
         assertFalse(SpeechEngineUtils.shouldDropUtterance("Hello world", null))
+        assertFalse(SpeechEngineUtils.shouldDropUtterance("Hello world", 0.0f))
+        assertFalse(SpeechEngineUtils.shouldDropUtterance("Hello world", -1.0f))
+
+        // Utterance of 3+ words NEVER dropped regardless of low confidence
+        assertFalse(SpeechEngineUtils.shouldDropUtterance("Hello beautiful world", 0.05f))
+        assertFalse(SpeechEngineUtils.shouldDropUtterance("Hello beautiful world", 0.10f))
 
         // Drop wake-word noise
         assertTrue(SpeechEngineUtils.shouldDropUtterance("hey google", 0.95f))

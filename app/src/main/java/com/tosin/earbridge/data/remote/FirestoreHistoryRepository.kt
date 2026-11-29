@@ -40,7 +40,7 @@ class FirestoreHistoryRepository {
     }
 
     suspend fun saveSession(session: TranslationSession) {
-        val uid = ensureAnonymousAuth() ?: run {
+        val uid = auth.currentUser?.uid ?: kotlinx.coroutines.withTimeoutOrNull(3000) { ensureAnonymousAuth() } ?: run {
             Log.i(tag, "No authenticated uid; keeping session ${session.id} local")
             return
         }
@@ -59,7 +59,7 @@ class FirestoreHistoryRepository {
                 "avgDeviceMs" to session.avgDeviceMs,
                 "avgCloudMs" to session.avgCloudMs
             )
-            sessionDoc.set(sessionData).await()
+            sessionDoc.set(sessionData)
 
             // Save lines in subcollection
             val linesBatch = firestore.batch()
@@ -80,15 +80,15 @@ class FirestoreHistoryRepository {
                 )
                 linesBatch.set(lineDoc, lineData)
             }
-            linesBatch.commit().await()
-            Log.d(tag, "Saved session ${session.id} with ${session.lines.size} lines")
+            linesBatch.commit()
+            Log.d(tag, "Dispatched saveSession ${session.id} with ${session.lines.size} lines")
         } catch (e: Exception) {
             Log.w(tag, "Firestore saveSession warning: ${e.message}")
         }
     }
 
     suspend fun addLineToSession(sessionId: String, line: TranslationLine) {
-        val uid = ensureAnonymousAuth() ?: run {
+        val uid = auth.currentUser?.uid ?: kotlinx.coroutines.withTimeoutOrNull(3000) { ensureAnonymousAuth() } ?: run {
             Log.i(tag, "No authenticated uid; keeping line ${line.id} local")
             return
         }
@@ -109,9 +109,11 @@ class FirestoreHistoryRepository {
                 "routeReason" to line.routeReason,
                 "offline" to line.isOffline,
                 "error" to line.translationError,
+                "voiceNotice" to line.voiceNotice,
+                "isSpokenAloud" to line.isSpokenAloud,
                 "createdAt" to com.google.firebase.Timestamp(java.util.Date(line.createdAt))
             )
-            lineDoc.set(lineData).await()
+            lineDoc.set(lineData)
         } catch (e: Exception) {
             Log.w(tag, "Failed to append line to session: ${e.message}")
         }
@@ -203,6 +205,8 @@ class FirestoreHistoryRepository {
                     routeReason = doc.getString("routeReason") ?: "",
                     isOffline = doc.getBoolean("offline") ?: false,
                     translationError = doc.getString("error"),
+                    voiceNotice = doc.getString("voiceNotice"),
+                    isSpokenAloud = doc.getBoolean("isSpokenAloud") ?: false,
                     createdAt = ts?.toDate()?.time ?: System.currentTimeMillis()
                 )
             }

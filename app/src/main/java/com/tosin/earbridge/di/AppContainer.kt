@@ -40,7 +40,14 @@ class AppContainer(private val context: Context) {
 
     val speechEngine by lazy { SpeechEngine(context, userPreferencesRepository) }
 
-    val voiceOut by lazy { VoiceOut(context, userPreferencesRepository) }
+    val voiceOut by lazy {
+        VoiceOut(
+            context = context,
+            userPreferencesRepository = userPreferencesRepository,
+            speechEngine = speechEngine,
+            audioRouteMonitor = audioRouteMonitor
+        )
+    }
 
     val audioRouteMonitor by lazy { AudioRouteMonitor(context) }
 
