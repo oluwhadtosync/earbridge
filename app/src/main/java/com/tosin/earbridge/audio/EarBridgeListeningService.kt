@@ -19,7 +19,7 @@ class EarBridgeListeningService : Service() {
 
     companion object {
         const val ACTION_START = "com.tosin.earbridge.action.START_LISTENING_SERVICE"
-        const val ACTION_STOP = "com.tosin.earbridge.action.STOP_LISTENING_SERVICE"
+        const val ACTION_STOP_FROM_NOTIFICATION = "com.tosin.earbridge.action.STOP_FROM_NOTIFICATION"
         private const val CHANNEL_ID = "earbridge_listening_channel"
         private const val NOTIFICATION_ID = 1001
 
@@ -35,10 +35,7 @@ class EarBridgeListeningService : Service() {
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, EarBridgeListeningService::class.java).apply {
-                action = ACTION_STOP
-            }
-            context.startService(intent)
+            context.stopService(Intent(context, EarBridgeListeningService::class.java))
         }
     }
 
@@ -51,10 +48,10 @@ class EarBridgeListeningService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_STOP -> {
+            ACTION_STOP_FROM_NOTIFICATION -> {
                 try {
                     val app = application as? EarBridgeApp
-                    app?.container?.speechEngine?.stopListening()
+                    app?.container?.sessionController?.stopAndSaveSession()
                 } catch (_: Exception) {}
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
@@ -79,7 +76,7 @@ class EarBridgeListeningService : Service() {
         )
 
         val stopIntent = Intent(this, EarBridgeListeningService::class.java).apply {
-            action = ACTION_STOP
+            action = ACTION_STOP_FROM_NOTIFICATION
         }
         val stopPendingIntent = PendingIntent.getService(
             this,

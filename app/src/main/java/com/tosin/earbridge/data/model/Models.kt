@@ -7,6 +7,12 @@ enum class MessageDirection {
     REPLY   // Me -> Them (spoken aloud via phone speaker)
 }
 
+data class Utterance(
+    val text: String,
+    val langCode: String,
+    val direction: MessageDirection
+)
+
 enum class HybridSource(val label: String) {
     ON_DEVICE("On-device · Nano"),
     IN_CLOUD("Cloud · Gemini"),

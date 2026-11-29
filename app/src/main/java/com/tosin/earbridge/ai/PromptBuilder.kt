@@ -29,6 +29,10 @@ object PromptBuilder {
     fun cleanTranslationOutput(raw: String): String {
         var cleaned = raw.trim()
 
+        if (cleaned.equals("<SKIP>", ignoreCase = true) || cleaned.contains("<SKIP>")) {
+            return "<SKIP>"
+        }
+
         // Strip markdown code fences if model wrapped in ```
         if (cleaned.startsWith("```") && cleaned.endsWith("```")) {
             cleaned = cleaned.removeSurrounding("```").trim()

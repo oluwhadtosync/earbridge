@@ -1,6 +1,7 @@
 package com.tosin.earbridge.data.local
 
 import android.content.Context
+import android.os.Build
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
@@ -18,7 +19,10 @@ data class UserSettings(
     val captionOnlyMode: Boolean = false,
     val keepScreenOn: Boolean = true,
     val routingPolicyOverride: String? = null, // null / "remote" means use Remote Config. Otherwise "prefer_device" or "prefer_cloud"
-    val pauseOnEarbuds: Boolean = true,
+    val pauseOnEarbuds: Boolean = false,
+    val enhancedMic: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU,
+    val biasingStrings: List<String> = emptyList(),
+    val privacyGuardEnabled: Boolean = true,
     val onboardingCompleted: Boolean = false
 )
 
@@ -30,6 +34,9 @@ class UserPreferencesRepository(private val context: Context) {
     private val keyKeepScreenOn = booleanPreferencesKey("keep_screen_on")
     private val keyRoutingPolicy = stringPreferencesKey("routing_policy_override")
     private val keyPauseOnEarbuds = booleanPreferencesKey("pause_on_earbuds")
+    private val keyEnhancedMic = booleanPreferencesKey("enhanced_mic")
+    private val keyBiasingStrings = stringPreferencesKey("biasing_strings")
+    private val keyPrivacyGuard = booleanPreferencesKey("privacy_guard_enabled")
     private val keyOnboardingDone = booleanPreferencesKey("onboarding_completed")
 
     val settingsFlow: Flow<UserSettings> = context.dataStore.data.map { prefs ->
@@ -40,6 +47,14 @@ class UserPreferencesRepository(private val context: Context) {
             rawRouting
         }
 
+        val defaultEnhanced = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+        val rawBiasing = prefs[keyBiasingStrings] ?: ""
+        val biasingList = if (rawBiasing.isNotBlank()) {
+            rawBiasing.split(",").map { it.trim() }.filter { it.isNotBlank() }
+        } else {
+            emptyList()
+        }
+
         UserSettings(
             defaultSrcLang = prefs[keySrcLang] ?: "fr",
             defaultTgtLang = prefs[keyTgtLang] ?: "en",
@@ -47,7 +62,10 @@ class UserPreferencesRepository(private val context: Context) {
             captionOnlyMode = prefs[keyCaptionOnly] ?: false,
             keepScreenOn = prefs[keyKeepScreenOn] ?: true,
             routingPolicyOverride = effectiveRouting,
-            pauseOnEarbuds = prefs[keyPauseOnEarbuds] ?: true,
+            pauseOnEarbuds = prefs[keyPauseOnEarbuds] ?: false,
+            enhancedMic = prefs[keyEnhancedMic] ?: defaultEnhanced,
+            biasingStrings = biasingList,
+            privacyGuardEnabled = prefs[keyPrivacyGuard] ?: true,
             onboardingCompleted = prefs[keyOnboardingDone] ?: false
         )
     }
@@ -90,6 +108,24 @@ class UserPreferencesRepository(private val context: Context) {
     suspend fun updatePauseOnEarbuds(enabled: Boolean) {
         context.dataStore.edit { prefs ->
             prefs[keyPauseOnEarbuds] = enabled
+        }
+    }
+
+    suspend fun updateEnhancedMic(enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[keyEnhancedMic] = enabled
+        }
+    }
+
+    suspend fun updateBiasingStrings(strings: List<String>) {
+        context.dataStore.edit { prefs ->
+            prefs[keyBiasingStrings] = strings.joinToString(",")
+        }
+    }
+
+    suspend fun updatePrivacyGuard(enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[keyPrivacyGuard] = enabled
         }
     }
 

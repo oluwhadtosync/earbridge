@@ -1,9 +1,9 @@
 package com.tosin.earbridge
 
+import android.speech.SpeechRecognizer
 import com.tosin.earbridge.ai.SelectedModelType
 import com.tosin.earbridge.ai.TranslationRouter
 import com.tosin.earbridge.audio.SpeechEngineUtils
-import android.speech.SpeechRecognizer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -18,7 +18,7 @@ class RoutingLogicTest {
             policy = "smart",
             srcLang = "fr",
             tgtLang = "en",
-            validatedLangs = listOf("en", "ko"),
+            validatedLangs = listOf("en", "fr", "es", "de", "pt", "ko", "zh", "hi", "ar"),
             onDeviceStatus = "AVAILABLE",
             quotaExceeded = false
         )
@@ -27,47 +27,97 @@ class RoutingLogicTest {
     }
 
     @Test
-    fun testRouting_whenOnlineValidatedPairAvailable_prefersDevice() {
+    fun testRouting_whenAvailableAndSupportedPair_prefersDevice() {
         val decision = TranslationRouter.decideRouting(
             isOnline = true,
             policy = "smart",
             srcLang = "en",
-            tgtLang = "ko",
-            validatedLangs = listOf("en", "ko"),
+            tgtLang = "fr",
+            validatedLangs = listOf("en", "fr", "es", "de", "pt", "ko", "zh", "hi", "ar"),
             onDeviceStatus = "AVAILABLE",
             quotaExceeded = false
         )
         assertEquals(SelectedModelType.DEVICE_FIRST, decision.modelType)
-        assertTrue(decision.reason.contains("validated pair"))
+        assertTrue(decision.reason.contains("On-device · Nano · private"))
     }
 
     @Test
-    fun testRouting_whenOnlineUnvalidatedPair_prefersCloud() {
-        val decision = TranslationRouter.decideRouting(
-            isOnline = true,
-            policy = "smart",
-            srcLang = "yo",
-            tgtLang = "en",
-            validatedLangs = listOf("en", "ko"),
-            onDeviceStatus = "AVAILABLE",
-            quotaExceeded = false
-        )
-        assertEquals(SelectedModelType.CLOUD_FIRST, decision.modelType)
-        assertTrue(decision.reason.contains("multilingual cloud"))
+    fun testRouting_lowResourceLanguages_routeToCloud() {
+        val lowResourceLangs = listOf("yo", "ha", "ig", "pcm", "sw")
+        for (lang in lowResourceLangs) {
+            val decision = TranslationRouter.decideRouting(
+                isOnline = true,
+                policy = "smart",
+                srcLang = lang,
+                tgtLang = "en",
+                validatedLangs = listOf("en", "fr", "es", "de", "pt", "ko", "zh", "hi", "ar"),
+                onDeviceStatus = "AVAILABLE",
+                quotaExceeded = false
+            )
+            assertEquals(SelectedModelType.CLOUD_FIRST, decision.modelType)
+            assertTrue("Expected low-resource reason for $lang", decision.reason.contains("cloud: low-resource language needs Gemini cloud"))
+        }
     }
 
     @Test
-    fun testRouting_whenValidatedPairButNanoUnavailable_prefersCloud() {
+    fun testRouting_whenNanoDownloadable_routesToCloudWithDownloadingReason() {
         val decision = TranslationRouter.decideRouting(
             isOnline = true,
             policy = "smart",
             srcLang = "en",
-            tgtLang = "ko",
-            validatedLangs = listOf("en", "ko"),
+            tgtLang = "fr",
+            validatedLangs = listOf("en", "fr", "es", "de", "pt", "ko", "zh", "hi", "ar"),
+            onDeviceStatus = "DOWNLOADABLE",
+            quotaExceeded = false,
+            downloadBytes = 42 * 1024 * 1024L
+        )
+        assertEquals(SelectedModelType.CLOUD_FIRST, decision.modelType)
+        assertEquals("cloud: Nano downloading (42 MB)", decision.reason)
+    }
+
+    @Test
+    fun testRouting_whenNanoUnavailable_routesToCloudWithUnsupportedReason() {
+        val decision = TranslationRouter.decideRouting(
+            isOnline = true,
+            policy = "smart",
+            srcLang = "en",
+            tgtLang = "fr",
+            validatedLangs = listOf("en", "fr", "es", "de", "pt", "ko", "zh", "hi", "ar"),
             onDeviceStatus = "UNAVAILABLE",
             quotaExceeded = false
         )
         assertEquals(SelectedModelType.CLOUD_FIRST, decision.modelType)
+        assertEquals("cloud: Gemini Nano not supported on this phone", decision.reason)
+    }
+
+    @Test
+    fun testRouting_whenLanguageNotSupportedOnDevice_routesToCloud() {
+        val decision = TranslationRouter.decideRouting(
+            isOnline = true,
+            policy = "smart",
+            srcLang = "en",
+            tgtLang = "ja", // ja not in validated list
+            validatedLangs = listOf("en", "fr", "es", "de", "pt", "ko", "zh", "hi", "ar"),
+            onDeviceStatus = "AVAILABLE",
+            quotaExceeded = false
+        )
+        assertEquals(SelectedModelType.CLOUD_FIRST, decision.modelType)
+        assertEquals("cloud: language not supported on-device", decision.reason)
+    }
+
+    @Test
+    fun testRouting_privateMode_deviceOnly() {
+        val decision = TranslationRouter.decideRouting(
+            isOnline = true,
+            policy = "private_mode_on_device",
+            srcLang = "en",
+            tgtLang = "fr",
+            validatedLangs = listOf("en", "fr", "es", "de", "pt", "ko", "zh", "hi", "ar"),
+            onDeviceStatus = "AVAILABLE",
+            quotaExceeded = false
+        )
+        assertEquals(SelectedModelType.DEVICE_ONLY, decision.modelType)
+        assertTrue(decision.reason.contains("private"))
     }
 
     @Test
@@ -77,7 +127,7 @@ class RoutingLogicTest {
             policy = "prefer_device",
             srcLang = "es",
             tgtLang = "fr",
-            validatedLangs = listOf("en", "ko"),
+            validatedLangs = listOf("en", "fr", "es", "de", "pt"),
             onDeviceStatus = "AVAILABLE",
             quotaExceeded = false
         )
@@ -91,8 +141,8 @@ class RoutingLogicTest {
             isOnline = true,
             policy = "prefer_cloud",
             srcLang = "en",
-            tgtLang = "ko",
-            validatedLangs = listOf("en", "ko"),
+            tgtLang = "fr",
+            validatedLangs = listOf("en", "fr", "es", "de", "pt"),
             onDeviceStatus = "AVAILABLE",
             quotaExceeded = false
         )
@@ -106,8 +156,8 @@ class RoutingLogicTest {
             isOnline = true,
             policy = "smart",
             srcLang = "en",
-            tgtLang = "ko",
-            validatedLangs = listOf("en", "ko"),
+            tgtLang = "fr",
+            validatedLangs = listOf("en", "fr", "es", "de", "pt"),
             onDeviceStatus = "AVAILABLE",
             quotaExceeded = true
         )
@@ -115,7 +165,21 @@ class RoutingLogicTest {
         assertTrue(decision.reason.contains("quota reached"))
     }
 
-    // Unit tests for toBcp47
+    @Test
+    fun testPrivacyGuard_redactAndRestoreSpans() {
+        val input = "Please call +2348012345678 and pay 5000 naira"
+        val redacted = TranslationRouter.redactSpansLocally(input)
+        assertTrue(redacted.redactedText.contains("[PHONE]"))
+        assertTrue(redacted.redactedText.contains("[AMOUNT]"))
+        assertFalse(redacted.redactedText.contains("+2348012345678"))
+
+        // Simulate cloud translation preserving placeholders
+        val translatedWithPlaceholders = "Veuillez appeler [PHONE] et payer [AMOUNT]"
+        val restored = TranslationRouter.restoreSpansLocally(translatedWithPlaceholders, redacted.replacements)
+        assertTrue(restored.contains("+2348012345678"))
+        assertTrue(restored.contains("5000 naira"))
+    }
+
     @Test
     fun testToBcp47_mappings() {
         assertEquals("fr-FR", SpeechEngineUtils.toBcp47("fr"))
@@ -135,7 +199,30 @@ class RoutingLogicTest {
         assertEquals("ja-JP", SpeechEngineUtils.toBcp47("ja-JP"))
     }
 
-    // Unit tests for speech-error classification
+    @Test
+    fun testConfidenceAndNoiseFilter() {
+        // Drop < 2 chars
+        assertTrue(SpeechEngineUtils.shouldDropUtterance("a", 0.9f))
+        assertTrue(SpeechEngineUtils.shouldDropUtterance("", 0.9f))
+        assertTrue(SpeechEngineUtils.shouldDropUtterance(" ", null))
+
+        // Drop confidence < 0.4
+        assertTrue(SpeechEngineUtils.shouldDropUtterance("Hello world", 0.35f))
+        assertFalse(SpeechEngineUtils.shouldDropUtterance("Hello world", 0.45f))
+        assertFalse(SpeechEngineUtils.shouldDropUtterance("Hello world", null))
+
+        // Drop wake-word noise
+        assertTrue(SpeechEngineUtils.shouldDropUtterance("hey google", 0.95f))
+        assertTrue(SpeechEngineUtils.shouldDropUtterance("Hey Google", 0.95f))
+        assertTrue(SpeechEngineUtils.shouldDropUtterance("ok google", 0.95f))
+        assertTrue(SpeechEngineUtils.shouldDropUtterance("hey google what is the time", 0.95f))
+        assertTrue(SpeechEngineUtils.shouldDropUtterance("ok google play music", 0.95f))
+
+        // Accept normal valid speech
+        assertFalse(SpeechEngineUtils.shouldDropUtterance("Good morning, how are you?", 0.85f))
+        assertFalse(SpeechEngineUtils.shouldDropUtterance("Where is the train station?", 0.92f))
+    }
+
     @Test
     fun testSpeechError_classification() {
         assertEquals(

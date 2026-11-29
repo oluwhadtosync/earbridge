@@ -7,7 +7,7 @@
   "rulesSummary": [
     "Users sign in anonymously and access only their own live translation sessions and history.",
     "Unauthenticated clients cannot access or modify any session transcripts.",
-    "The app administrator (oluwhadtosync@gmail.com) has access for backend management."
+    "Only the signed-in anonymous user can read/write their own /users/{uid} data."
   ],
   "serviceAccount": false
 }

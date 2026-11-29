@@ -11,8 +11,17 @@ import com.tosin.earbridge.audio.VoiceOut
 import com.tosin.earbridge.data.local.UserPreferencesRepository
 import com.tosin.earbridge.data.remote.FirestoreHistoryRepository
 import com.tosin.earbridge.data.remote.RemoteConfigManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+
+interface SessionController {
+    fun stopAndSaveSession()
+}
 
 class AppContainer(private val context: Context) {
+    var sessionController: SessionController? = null
+
     val remoteConfigManager by lazy { RemoteConfigManager() }
 
     val historyRepository by lazy { FirestoreHistoryRepository() }
@@ -29,27 +38,31 @@ class AppContainer(private val context: Context) {
         TranslationRouter(context, remoteConfigManager, onDeviceManager)
     }
 
-    val speechEngine by lazy { SpeechEngine(context) }
+    val speechEngine by lazy { SpeechEngine(context, userPreferencesRepository) }
 
     val voiceOut by lazy { VoiceOut(context, userPreferencesRepository) }
 
     val audioRouteMonitor by lazy { AudioRouteMonitor(context) }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var pauseOnEarbudsSetting = false
 
     init {
+        CoroutineScope(Dispatchers.Main).launch {
+            userPreferencesRepository.settingsFlow.collect { settings ->
+                pauseOnEarbudsSetting = settings.pauseOnEarbuds
+            }
+        }
+
         // Wire feedback loop prevention between voice output and speech recognition:
         // Always pause while TTS plays through the speaker or during reply mode.
-        // With earbuds, pause only if a setting says so (default: pause).
+        // With earbuds, do NOT pause unless setting 'pauseOnEarbuds' is enabled (default false).
         voiceOut.onSpeechStart = {
             mainHandler.post {
                 val isEarbuds = audioRouteMonitor.isEarbudsConnected()
                 val isReply = voiceOut.isReplyModeActive
-                // Always pause while playing through speaker or during reply mode.
-                // With earbuds, pause by default.
-                if (!isEarbuds || isReply) {
-                    speechEngine.pauseForPlayback()
-                } else {
+                val shouldPause = !isEarbuds || isReply || pauseOnEarbudsSetting
+                if (shouldPause) {
                     speechEngine.pauseForPlayback()
                 }
             }

@@ -6,7 +6,7 @@
     </entry>
     <entry>
         <key>on_device_validated_langs</key>
-        <value>en,ko</value>
+        <value>en,fr,es,de,pt,ko,zh,hi,ar</value>
     </entry>
     <entry>
         <key>routing_policy</key>
@@ -14,10 +14,12 @@
     </entry>
     <entry>
         <key>translation_prompt_template</key>
-        <value>You are a live speech interpreter. Translate the SPEECH from {SRC} to {TGT}.
-Rules: Output ONLY the translation. No quotes, no notes, no transliteration.
-Keep names, numbers, and amounts exactly. Keep it natural and spoken, not formal.
-If the speech is already in {TGT}, return it unchanged.
+        <value>You are a live speech interpreter and translator.
+Task:
+1. Contextually repair any obvious speech recognition transcription errors in the input SPEECH using recent context.
+2. If the input SPEECH is background noise, gibberish, an accidental fragment, or not a real coherent utterance, output EXACTLY the token &lt;SKIP&gt; and nothing else.
+3. Otherwise, translate the repaired speech from {SRC} to {TGT}.
+Rules: Output ONLY the translation (or &lt;SKIP&gt;). No quotes, no explanations, no notes, no markdown. Keep names, numbers, and amounts intact. Keep the phrasing natural and spoken. If already in {TGT}, output the text unchanged.
 Recent context (for meaning only, do not translate): {CONTEXT}
 SPEECH: {TEXT}</value>
     </entry>

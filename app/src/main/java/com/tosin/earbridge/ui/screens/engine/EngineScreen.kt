@@ -21,6 +21,7 @@ import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
@@ -363,7 +364,120 @@ fun EngineScreen(
                 }
             }
 
-            // 4. Quick Inference Diagnostic Check
+            // 4. Privacy Guard Status & Telemetry Card
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Default.Security,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(24.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Privacy Guard Status",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    if (onDeviceStatus != "AVAILABLE") {
+                        Surface(
+                            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.6f),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Warning,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Privacy Guard needs Gemini Nano (Currently unavailable on this hardware)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(10.dp))
+                    }
+
+                    val guardStats by container.translationRouter.privacyGuardStats.collectAsState()
+                    Surface(
+                        color = MaterialTheme.colorScheme.background,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            horizontalArrangement = Arrangement.SpaceAround
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(
+                                    text = "${guardStats.keptOnDevice}",
+                                    style = MaterialTheme.typography.titleLarge,
+                                    color = NanoGreen,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "Kept on device",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(
+                                    text = "${guardStats.redacted}",
+                                    style = MaterialTheme.typography.titleLarge,
+                                    color = CloudBlue,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "Redacted",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(
+                                    text = "${guardStats.cloudClean}",
+                                    style = MaterialTheme.typography.titleLarge,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "Cloud",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 5. Hybrid AI Benchmark Proof for Judges
+            var benchmarkResult by remember { mutableStateOf<com.tosin.earbridge.ai.HybridBenchmarkResult?>(null) }
+            var isBenchmarking by remember { mutableStateOf(false) }
+
             Card(
                 shape = RoundedCornerShape(16.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
@@ -371,62 +485,128 @@ fun EngineScreen(
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
-                        text = "Live Model Test Check",
+                        text = "Hybrid AI Benchmark (Judges Proof)",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold
                     )
-                    Spacer(modifier = Modifier.height(8.dp))
+                    Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "Translate 'Good morning, how are you?' to French:",
-                        style = MaterialTheme.typography.bodyMedium
+                        text = "Runs the exact same English sentence simultaneously through PREFER_ON_DEVICE and PREFER_IN_CLOUD to prove hybrid inference routing and live latency differential.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
 
-                    Spacer(modifier = Modifier.height(10.dp))
+                    Spacer(modifier = Modifier.height(12.dp))
 
                     Button(
                         onClick = {
-                            isTesting = true
-                            testResultText = null
+                            isBenchmarking = true
                             scope.launch {
-                                val res = container.translationRouter.translate(
-                                    text = testInput,
-                                    srcLangCode = "en",
-                                    srcLangName = "English",
-                                    tgtLangCode = "fr",
-                                    tgtLangName = "French",
-                                    localPolicyOverride = settings.routingPolicyOverride
-                                )
-                                testResultText = "Result: \"${res.translatedText}\"\nSource: ${res.source.label}\nLatency: ${res.latencyMs} ms\nReason: ${res.reason}"
-                                isTesting = false
+                                benchmarkResult = container.translationRouter.runHybridBenchmark()
+                                isBenchmarking = false
                             }
                         },
-                        enabled = !isTesting
+                        enabled = !isBenchmarking,
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        if (isTesting) {
+                        if (isBenchmarking) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(16.dp),
                                 color = Color.White,
                                 strokeWidth = 2.dp
                             )
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("Inferring...")
+                            Text("Benchmarking Hybrid AI Engines...")
                         } else {
-                            Text("Run Hybrid Test Call")
+                            Icon(imageVector = Icons.Default.Speed, contentDescription = null)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Run Hybrid Test (Side-by-Side)")
                         }
                     }
 
-                    if (testResultText != null) {
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Surface(
-                            color = MaterialTheme.colorScheme.background,
-                            shape = RoundedCornerShape(8.dp),
-                            modifier = Modifier.fillMaxWidth()
+                    if (benchmarkResult != null) {
+                        val result = benchmarkResult!!
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Text(
+                            text = "Test Prompt: \"${result.testSentence}\"",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Text(
-                                text = testResultText!!,
-                                style = MaterialTheme.typography.bodyMedium,
-                                modifier = Modifier.padding(12.dp)
-                            )
+                            // On-Device Column
+                            Surface(
+                                color = MaterialTheme.colorScheme.background,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp)) {
+                                    Text(
+                                        text = "On-Device",
+                                        fontWeight = FontWeight.Bold,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = NanoGreen
+                                    )
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = result.onDeviceResult.inferenceSource,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = "${result.onDeviceResult.latencyMs} ms",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = NanoGreen
+                                    )
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = if (result.onDeviceResult.error != null) "Notice: ${result.onDeviceResult.error}" else "\"${result.onDeviceResult.outputText}\"",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (result.onDeviceResult.error != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+
+                            // Cloud Column
+                            Surface(
+                                color = MaterialTheme.colorScheme.background,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp)) {
+                                    Text(
+                                        text = "Cloud",
+                                        fontWeight = FontWeight.Bold,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = CloudBlue
+                                    )
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = result.cloudResult.inferenceSource,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = "${result.cloudResult.latencyMs} ms",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = CloudBlue
+                                    )
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = if (result.cloudResult.error != null) "Notice: ${result.cloudResult.error}" else "\"${result.cloudResult.outputText}\"",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (result.cloudResult.error != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
                         }
                     }
                 }

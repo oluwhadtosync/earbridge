@@ -19,6 +19,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -58,6 +59,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -88,6 +90,7 @@ import com.tosin.earbridge.di.AppContainer
 import com.tosin.earbridge.ui.components.AudioRouteChip
 import com.tosin.earbridge.ui.components.HybridBadgeChip
 import com.tosin.earbridge.ui.components.LanguagePairSelector
+import com.tosin.earbridge.ui.theme.NanoGreen
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -106,11 +109,14 @@ fun HomeScreen(
     // State from ViewModel
     val srcLanguage by viewModel.srcLanguage.collectAsState()
     val tgtLanguage by viewModel.tgtLanguage.collectAsState()
-    val isReplyingMode by viewModel.isReplyingMode.collectAsState()
+    val replyState by viewModel.replyState.collectAsState()
+    val isPrivateMode by viewModel.isPrivateMode.collectAsState()
+    val privacyGuardEnabled by viewModel.privacyGuardEnabled.collectAsState()
     val currentSessionLines = viewModel.currentSessionLines
 
     // State from AppContainer services
     val audioRoute by container.audioRouteMonitor.currentRoute.collectAsState()
+    val onDeviceStatus by container.onDeviceManager.status.collectAsState()
     val isListening by container.speechEngine.isListening.collectAsState()
     val partialText by container.speechEngine.partialText.collectAsState()
     val engineStatus by container.speechEngine.engineStatus.collectAsState()
@@ -187,17 +193,65 @@ fun HomeScreen(
                     .fillMaxWidth()
                     .navigationBarsPadding()
                     .background(MaterialTheme.colorScheme.surface)
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                // Partial utterance live speech bubble
-                AnimatedVisibility(visible = partialText.isNotBlank()) {
+                // Reply flow banner: "Speak now in English — they'll hear French" with big Cancel button & partial text
+                AnimatedVisibility(visible = replyState !is ReplyState.Idle) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 4.dp)
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = if (replyState is ReplyState.Speaking) {
+                                        "Speaking in ${srcLanguage.name} aloud…"
+                                    } else {
+                                        "Speak now in ${tgtLanguage.name} — they'll hear ${srcLanguage.name}"
+                                    },
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                OutlinedButton(
+                                    onClick = { viewModel.onCancelReply() },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                                ) {
+                                    Text("Cancel", maxLines = 1, fontSize = 14.sp)
+                                }
+                            }
+
+                            if (replyState is ReplyState.Listening) {
+                                val partial = (replyState as ReplyState.Listening).partialText
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = if (partial.isNotBlank()) "\"$partial\"" else "Listening for your reply…",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Partial utterance live speech bubble for normal listen mode
+                AnimatedVisibility(visible = partialText.isNotBlank() && replyState is ReplyState.Idle) {
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceVariant,
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(bottom = 12.dp)
+                            .padding(bottom = 4.dp)
                     ) {
                         Row(
                             modifier = Modifier.padding(12.dp),
@@ -219,9 +273,46 @@ fun HomeScreen(
                     }
                 }
 
+                // Row 1 = Start/Stop (fillMaxWidth, 56dp)
+                Button(
+                    onClick = {
+                        val hasAudioPerm = ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.RECORD_AUDIO
+                        ) == PackageManager.PERMISSION_GRANTED
+
+                        if (hasAudioPerm) {
+                            viewModel.onStartStopClicked(hasPermission = true)
+                        } else {
+                            permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isListening) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(56.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isListening) Icons.Default.Stop else Icons.Default.Mic,
+                        contentDescription = null
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (isListening) "Stop" else "Start",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 16.sp
+                    )
+                }
+
+                // Row 2 = CC toggle + "Reply aloud" OutlinedButton (weight 1f)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     // Caption-only quick toggle
@@ -241,63 +332,37 @@ fun HomeScreen(
                         )
                     }
 
-                    // Primary Start / Stop continuous listening button
-                    Button(
+                    // "Reply aloud" OutlinedButton (weight 1f)
+                    OutlinedButton(
                         onClick = {
                             val hasAudioPerm = ContextCompat.checkSelfPermission(
                                 context,
                                 Manifest.permission.RECORD_AUDIO
                             ) == PackageManager.PERMISSION_GRANTED
-
                             if (hasAudioPerm) {
-                                viewModel.onStartStopClicked(hasPermission = true)
+                                viewModel.onReplyClicked(hasPermission = true)
                             } else {
                                 permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                             }
                         },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = if (isListening) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
-                        ),
-                        modifier = Modifier
-                            .weight(1.4f)
-                            .heightIn(min = 56.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (isListening) Icons.Default.Stop else Icons.Default.Mic,
-                            contentDescription = null
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = if (isListening) "Stop" else "Start",
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-
-                    // Reply Aloud button (Me -> Them via speaker)
-                    FilledTonalButton(
-                        onClick = { viewModel.onReplyAloudClicked() },
-                        colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = if (isReplyingMode) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant
-                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp),
                         modifier = Modifier
                             .weight(1f)
-                            .heightIn(min = 56.dp)
+                            .height(48.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Default.RecordVoiceOver,
                             contentDescription = null,
-                            tint = if (isReplyingMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                            modifier = Modifier.size(18.dp)
                         )
-                        Spacer(modifier = Modifier.width(4.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = if (isReplyingMode) "Replying" else "Reply",
+                            text = "Reply aloud",
                             maxLines = 1,
                             softWrap = false,
                             overflow = TextOverflow.Ellipsis,
-                            fontWeight = if (isReplyingMode) FontWeight.Bold else FontWeight.Normal
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium
                         )
                     }
                 }
@@ -358,6 +423,93 @@ fun HomeScreen(
                 onTgtLanguageChanged = { newTgt -> viewModel.setTgtLanguage(newTgt) },
                 onSwapLanguages = { viewModel.onSwapLanguages() }
             )
+
+            // Private mode (on-device only) switch
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "Private mode (on-device only)",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Medium
+                    )
+                    if (isPrivateMode) {
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Surface(
+                            color = NanoGreen.copy(alpha = 0.15f),
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Text(
+                                text = "Private · Nano",
+                                color = NanoGreen,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
+                Switch(
+                    checked = isPrivateMode,
+                    onCheckedChange = { viewModel.togglePrivateMode() }
+                )
+            }
+
+            // Privacy Guard toggle switch (default ON)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "Privacy Guard",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Surface(
+                        color = if (privacyGuardEnabled) NanoGreen.copy(alpha = 0.15f) else MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(6.dp)
+                    ) {
+                        Text(
+                            text = if (privacyGuardEnabled) "Active" else "Off",
+                            color = if (privacyGuardEnabled) NanoGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+                Switch(
+                    checked = privacyGuardEnabled,
+                    onCheckedChange = { viewModel.togglePrivacyGuard(it) }
+                )
+            }
+
+            if (isPrivateMode && onDeviceStatus != "AVAILABLE") {
+                Surface(
+                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 2.dp),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text(
+                        text = "Private mode needs Gemini Nano — see Engine screen",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
+            }
 
             // Speech Engine Live Status Row with pulsing dot
             SpeechEngineStatusRow(

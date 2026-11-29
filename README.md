@@ -17,19 +17,21 @@ Put in any earbuds (Bluetooth or wired). When someone speaks to you in French, Y
 
 ### Key Highlights
 - **Zero Special Hardware:** Works with any standard Bluetooth or wired earbuds, or directly on the phone speaker.
-- **Private & Local When Possible:** Uses **Gemini Nano** on-device via Android AICore for zero latency, zero cloud cost, and complete offline privacy.
-- **Multilingual Power When Needed:** Instantly falls back to **Gemini in the Cloud** for complex and regional languages (Yoruba, Hausa, Igbo, Nigerian Pidgin, Swahili, and more).
-- **Audio Feedback Loop Prevention:** Speech recognition automatically mutes when playing audio out loud through the phone speaker to eliminate echo loops.
+- **On-Device by Default:** Uses **Gemini Nano** on-device via Android AICore for zero latency, zero cloud cost, and complete offline privacy.
+- **Multilingual Cloud Power:** Seamlessly falls back to **Gemini in the Cloud** (`gemini-3.1-flash-lite`) for regional and low-resource languages (Yoruba, Hausa, Igbo, Nigerian Pidgin, Swahili).
+- **Novel Privacy Guard:** Automatically scans utterances on-device before cloud calls. If sensitive personal data (names, phone numbers, financial amounts) is detected, EarBridge either keeps translation 100% on-device or redacts spans to `[NAME]`, `[AMOUNT]`, `[PHONE]` before sending to cloud, restoring them locally upon return.
+- **Speech Repair & Skip Filter:** Automatically contextually repairs speech recognition transcription slips and discards accidental background noise tokens (`<SKIP>`).
+- **Audio Feedback Loop Prevention:** Speech recognition automatically pauses when playing audio out loud through the phone speaker to eliminate echo loops.
 - **Caption-Only Mode:** An accessibility toggle that mutes speech output and presents large live captions for deaf and hard-of-hearing users.
 
 ---
 
-## 2. Hybrid Architecture & Firebase AI Logic
+## 2. Hybrid Architecture & Decision Table
 
-EarBridge is designed around **Firebase AI Logic hybrid inference**:
+EarBridge implements the core promise of **Firebase AI Logic hybrid inference** (`com.google.firebase:firebase-ai:18.2.0` and `com.google.firebase:firebase-ai-ondevice:16.0.0-beta08`):
 
 ```
-[Speaker Talks]
+[Speaker Speaks]
        │
        ▼
 [Phone Built-in Mic]
@@ -42,9 +44,11 @@ EarBridge is designed around **Firebase AI Logic hybrid inference**:
 │           TranslationRouter (Firebase AI Logic)        │
 │                                                        │
 │  Is Offline? ──► [PREFER_ON_DEVICE: Gemini Nano]       │
-│  Validated Pair (en ↔ ko)? ──► [Gemini Nano On-Device] │
-│  Multilingual / Complex Pair? ──► [Gemini in Cloud]    │
-│  AICore Quota/Busy? ──► [Auto Cloud Fallback]          │
+│  Nano AVAILABLE & Validated Pair? ──► [Gemini Nano]    │
+│  Low-Resource (yo, ha, ig, pcm, sw)? ──► [Cloud Gemini]│
+│  Nano DOWNLOADABLE? ──► [Auto-Download + Cloud Bridge] │
+│  Nano UNAVAILABLE? ──► [Cloud Gemini Fallback]         │
+│  Privacy Guard Sensitive? ──► [Local Redact / Device]  │
 └────────────────────────────────────────────────────────┘
        │
        ▼
@@ -53,106 +57,99 @@ EarBridge is designed around **Firebase AI Logic hybrid inference**:
   └── Reply Mode  ──► Forced to Phone Built-in Speaker
 ```
 
-### Smart Routing Policy Table
+### Hybrid Design Decision Table (Matching Code)
 
-| Condition | Selected Model Instance | Routing Reason Shown in Badge | Why |
+| Condition | Selected Model / Route | Reason Badge Displayed | Architectural Logic |
 |---|---|---|---|
-| **Device Offline** | `deviceFirstModel` (`PREFER_ON_DEVICE`) | `smart: offline mode (Gemini Nano)` | Continues operating locally without internet |
-| **Validated Pair (e.g. en ↔ ko) & Nano Available** | `deviceFirstModel` (`PREFER_ON_DEVICE`) | `smart: validated pair (en ↔ ko · On-Device)` | Lowest latency (300–450ms), zero cloud cost, 100% private |
-| **Multilingual Pair (e.g. fr, es, yo, ha, ig)** | `cloudFirstModel` (`PREFER_IN_CLOUD`) | `smart: multilingual cloud engine (<tgt>)` | Maximum translation fidelity across diverse dialects |
-| **AICore Quota Exceeded / Busy** | `cloudFirstModel` (`PREFER_IN_CLOUD`) | `smart: AICore battery quota reached → Cloud` | Automatic graceful degradation without crashing |
-| **User Override: Prefer Device** | `deviceFirstModel` (`PREFER_ON_DEVICE`) | `policy: user override prefer_device` | Manual developer/judge control |
-| **User Override: Prefer Cloud** | `cloudFirstModel` (`PREFER_IN_CLOUD`) | `policy: user override prefer_cloud` | Manual developer/judge control |
-
-Every translated utterance is tagged with an interactive badge displaying the engine used (`On-device · Nano` in green or `Cloud · Gemini` in blue), the latency in milliseconds, and the exact routing reason.
-
----
-
-## 3. Features
-
-1. **Live Listen Mode:** Continuous hands-free transcription and translation directly into your connected earbuds.
-2. **Reply Aloud Mode:** Forces translated voice output through the phone's built-in speaker (`AudioDeviceInfo.TYPE_BUILTIN_SPEAKER`) so the other person hears your answer without you removing your earbuds.
-3. **Audio Routing Awareness:** Real-time headset detection (`AudioDeviceCallback`). Warns if no earbuds are connected.
-4. **Caption-Only Accessibility:** Instant toggle to disable audio synthesis and show high-contrast large subtitles.
-5. **Session History & Cloud Sync:** Saved sessions synced to Cloud Firestore under anonymous auth. Includes copy-to-clipboard, system text sharing, and deletion.
-6. **Engine Diagnostics HUD:** Live status of Gemini Nano (`AVAILABLE`, `DOWNLOADABLE`, `DOWNLOADING`, `UNAVAILABLE`), model downloader with progress tracking, Remote Config parameters, and telemetry counters.
-7. **Single-Turn Contextual Prompting:** Passes recent dialogue context into single-turn prompts so pronouns and context carry over accurately.
+| **Nano AVAILABLE & Validated Pair** | `deviceFirst` (`PREFER_ON_DEVICE`) | `On-device · Nano · private · {ms}ms` | On-device default. Sub-400ms latency, zero cloud cost, complete local privacy. |
+| **Low-Resource Language (`yo, ha, ig, pcm, sw`)** | `cloudFirst` (`PREFER_IN_CLOUD`) | `Cloud · low-resource language · {ms}ms` | Regional African languages and dialects require Cloud Gemini's massive multilingual model. |
+| **Nano DOWNLOADABLE** | `cloudFirst` (`PREFER_IN_CLOUD`) | `Cloud · fallback: Nano downloading ({MB} MB) · {ms}ms` | Kicks off `onDeviceManager.downloadModel()` in background once; serves user seamlessly via Cloud meanwhile. |
+| **Nano UNAVAILABLE** | `cloudFirst` (`PREFER_IN_CLOUD`) | `Cloud · fallback: Nano unavailable · {ms}ms` | Non-AICore hardware or unsupported architecture automatically falls back to Cloud Gemini without error. |
+| **Unsupported Language on Device** | `cloudFirst` (`PREFER_IN_CLOUD`) | `Cloud · fallback: language not on-device · {ms}ms` | Language not in validated on-device list routes to Cloud Gemini. |
+| **Privacy Guard: Sensitive + Local Pair** | `deviceOnly` (`ONLY_ON_DEVICE`) | `On-device · kept private · {ms}ms` | Sensitive personal data detected: forced 100% on-device inference; never transmitted to network. |
+| **Privacy Guard: Sensitive + Cloud Lang** | `cloudFirst` (`PREFER_IN_CLOUD`) | `Cloud · redacted on-device · {ms}ms` | Spans redacted locally to `[NAME]`, `[AMOUNT]`, `[PHONE]`; translated in cloud; restored locally on device. |
+| **Device Offline (Nano Available)** | `deviceFirst` (`PREFER_ON_DEVICE`) | `Offline · Nano · {ms}ms` | Uninterrupted offline translation without internet. |
+| **Device Offline (Nano Unavailable)** | Error | Friendly Error Notice | Clear instruction informing the user that internet is required on non-Nano devices. |
+| **AICore Quota Exceeded / Busy** | `cloudFirst` (`PREFER_IN_CLOUD`) | `Cloud · fallback: recovered · {ms}ms` | Automatic graceful recovery if AICore battery or compute limits are reached. |
 
 ---
 
-## 4. Firebase Products Used
+## 3. Supported Devices & Compatibility
 
-1. **Firebase AI Logic & On-Device SDK (`firebase-ai:18.2.0`, `firebase-ai-ondevice:16.0.0-beta08`):** The primary hybrid engine driving Gemini Nano and Cloud Gemini (`gemini-3.1-flash-lite`).
-2. **Firebase App Check (`firebase-appcheck`):** Configured in code with `DebugAppCheckProviderFactory` for debug builds and `PlayIntegrityAppCheckProviderFactory` for release builds.
-3. **Firebase Authentication (`firebase-auth`):** Zero-friction Anonymous Authentication on launch with no login wall.
-4. **Cloud Firestore (`firebase-firestore`):** Secure persistence of translation sessions and utterance lines with offline caching.
-5. **Firebase Remote Config (`firebase-config`):** Dynamic OTA control over:
-   - `cloud_model_name` (`gemini-3.1-flash-lite`)
-   - `on_device_validated_langs` (`en,ko`)
-   - `routing_policy` (`smart`)
-   - `translation_prompt_template`
-   - `max_context_lines` (`2`)
+- **On-Device Gemini Nano (AICore):**
+  - Google Pixel 9, Pixel 9 Pro, Pixel 9 Pro XL, Pixel 9 Pro Fold
+  - Google Pixel 8, Pixel 8 Pro, Pixel 8a
+  - Samsung Galaxy S25 / S24 series, Z Fold6, Z Flip6
+  - Any device running Android 14+ with AICore service enabled
+- **Cloud Fallback Mode (Full Functionality):**
+  - Any Android smartphone or tablet running **Android 8.0 (API 26)** or higher with Google Play Services.
+  - Automatically activates when Gemini Nano is not present on the hardware.
 
 ---
 
-## 5. Supported Devices & Hardware Requirements
+## 4. Run It Yourself (Step-by-Step Setup)
 
-- **Cloud Translation:** Any Android phone running Android 8.0 (API 26) or higher.
-- **On-Device Gemini Nano:** Pixel 8 series, Pixel 9 series, Samsung Galaxy S24/S25 series, and modern devices supporting Android AICore.
-- **Non-AICore Devices:** The app seamlessly detects `UNAVAILABLE` for AICore and transparently operates via Cloud Gemini without any degraded user experience.
+### Quick Start (Pre-Built APK)
+- Download the debug build: [`app-debug.apk`](app/build/outputs/apk/debug/app-debug.apk)
+- Or build it directly using Gradle:
+  ```bash
+  ./gradlew assembleDebug
+  ```
 
----
-
-## 6. Setup & Build Instructions
-
-### Prerequisites
-- Android Studio Ladybug / Meerkat or Android SDK 36
-- Java 17+
-- Android device or emulator with Google Play Services
-
-### Step-by-Step Setup
+### Full Setup from Source
 1. **Clone the repository:**
    ```bash
    git clone https://github.com/tosinsync/earbridge.git
    cd earbridge
    ```
-2. **Firebase Project Setup:**
-   - Create a project in the [Firebase Console](https://console.firebase.google.com).
+2. **Firebase Project Configuration:**
+   - Create a project in [Firebase Console](https://console.firebase.google.com).
    - Add an Android App with package name: `com.tosin.earbridge`.
-   - Download `google-services.json` and place it in the `app/` folder.
-   - In Firebase Console, enable:
-     - **AI Services → AI Logic:** Click Get Started and enable Gemini Developer API.
-     - **Authentication:** Enable Anonymous Sign-In.
-     - **Firestore Database:** Create database and deploy rules from `firestore.rules`.
-     - **Remote Config:** Import `remoteconfig_template.json`.
-     - **App Check:** Go to App Check → APIs → Firebase AI Logic → Set to **Unenforced** (ensures judge sideloaded APKs run without requiring individual debug token allowlisting).
-3. **Build the APK:**
+   - Download `google-services.json` and save it to `app/google-services.json`.
+3. **Enable Firebase Services:**
+   - **AI Services → AI Logic:** Enable Gemini Developer API.
+   - **Build → App Check:** Under APIs, locate **Firebase AI Logic** and ensure enforcement is set to **Unenforced** (recommended for judging verification so sideloaded debug APKs run smoothly without manual debug token registration).
+   - **Build → Authentication:** Enable **Anonymous** sign-in provider.
+   - **Build → Cloud Firestore:** Create database (default) and deploy rules from [`firestore.rules`](firestore.rules).
+   - **Engage → Remote Config:** Set defaults matching `app/src/main/res/xml/remote_config_defaults.xml`.
+4. **Compile & Run:**
    ```bash
+   ./gradlew test
    ./gradlew assembleDebug
+   adb install -r app/build/outputs/apk/debug/app-debug.apk
    ```
-   The APK will be generated at `app/build/outputs/apk/debug/app-debug.apk`.
 
 ---
 
-## 7. Testing Instructions for Judges
+## 5. Testing Guide for Judges
 
-1. Sideload `app-debug.apk` onto an Android phone.
-2. Launch EarBridge. Onboarding introduces the app and requests microphone permission.
-3. Tap the **Engine Status** icon (top right) to view:
-   - On-device Gemini Nano status.
-   - Remote Config cloud model name.
-   - Real-time telemetry counters.
-4. On the Home screen:
-   - Select **French → English**.
-   - Tap **Start Listening** and speak French (or play French speech). Observe the live transcript appearing with the green/blue hybrid badge.
-   - Tap the badge chip to see the exact latency and routing reason.
-   - Tap **Reply Aloud**, speak English, and notice the output playing aloud via the phone speaker.
-   - Tap the caption toggle to test silent caption mode.
-5. Open **History** to review the saved session in Firestore.
+1. **Launch EarBridge:**
+   - The onboarding screen welcomes you and requests audio permission.
+   - Anonymous Firebase authentication completes automatically.
+2. **Inspect Engine Status (Top Right HUD):**
+   - Tap the Engine icon in the top app bar.
+   - View live Gemini Nano status (`AVAILABLE`, `DOWNLOADABLE`, or `UNAVAILABLE`).
+   - Check the **Privacy Guard Status** card showing real-time counters: `Kept on device`, `Redacted`, and `Cloud`.
+   - Tap **Run Hybrid Test (Side-by-Side)**: This sends a live prompt simultaneously to `PREFER_ON_DEVICE` and `PREFER_IN_CLOUD`, outputting the exact `inferenceSource` and latencies side-by-side for judging verification!
+3. **Live Interpretation Test:**
+   - On the Home screen, select **French → English**.
+   - Tap **Start** and speak French (or play a sample).
+   - Observe the live transcript appearing with the interactive hybrid chip (e.g. `On-device · Nano · private · 380ms` or `Cloud · Gemini · 720ms`).
+   - Tap any badge chip to open the **Hybrid Inference Details** dialog showing latency, engine, and router rationale.
+4. **Privacy Guard Test:**
+   - Ensure the **Privacy Guard** switch is ON (default).
+   - Say: *"Please call John at +2348012345678 and pay 5000 naira."*
+   - For cloud languages (e.g. Yoruba), observe the badge: `Cloud · redacted on-device`.
+   - Verify on the Engine screen that the `Redacted` counter incremented.
+5. **Reply Aloud Test:**
+   - Tap **Reply aloud**, speak in English.
+   - Audio will play out loud through the phone's external speaker so the counterparty can hear your translated reply.
+6. **Accessibility & History:**
+   - Toggle Caption Mode (CC icon) for silent visual subtitles.
+   - Tap History to review and copy past bilingual session transcripts synced to Cloud Firestore.
 
 ---
 
-## 8. Hackathon Disclosure
+## 6. License
 
-- Built from scratch during the **#BuildHybridAI 2026** hackathon (Nov 11 – Nov 30, 2026).
-- Open-source under the **Apache License 2.0**.
+This project is licensed under the **Apache License, Version 2.0**. See the [LICENSE](LICENSE) file for details.

@@ -13,9 +13,9 @@ import kotlinx.coroutines.tasks.await
 
 data class RemoteConfigValues(
     val cloudModelName: String = "gemini-3.1-flash-lite",
-    val onDeviceValidatedLangs: List<String> = listOf("en", "ko"),
+    val onDeviceValidatedLangs: List<String> = listOf("en", "fr", "es", "de", "pt", "ko", "zh", "hi", "ar"),
     val routingPolicy: String = "smart", // smart, prefer_device, prefer_cloud
-    val promptTemplate: String = "You are a live speech interpreter. Translate the SPEECH from {SRC} to {TGT}.\nRules: Output ONLY the translation. No quotes, no notes, no transliteration.\nKeep names, numbers, and amounts exactly. Keep it natural and spoken, not formal.\nIf the speech is already in {TGT}, return it unchanged.\nRecent context (for meaning only, do not translate): {CONTEXT}\nSPEECH: {TEXT}",
+    val promptTemplate: String = "You are a live speech interpreter and translator.\nTask:\n1. Contextually repair any obvious speech recognition transcription errors in the input SPEECH using recent context.\n2. If the input SPEECH is background noise, gibberish, an accidental fragment, or not a real coherent utterance, output EXACTLY the token <SKIP> and nothing else.\n3. Otherwise, translate the repaired speech from {SRC} to {TGT}.\nRules: Output ONLY the translation (or <SKIP>). No quotes, no explanations, no notes, no markdown. Keep names, numbers, and amounts intact. Keep the phrasing natural and spoken. If already in {TGT}, output the text unchanged.\nRecent context (for meaning only, do not translate): {CONTEXT}\nSPEECH: {TEXT}",
     val maxContextLines: Int = 2
 )
 
@@ -54,17 +54,17 @@ class RemoteConfigManager {
 
     private fun readCurrentValues() {
         val model = remoteConfig.getString("cloud_model_name").ifBlank { "gemini-3.1-flash-lite" }
-        val langsRaw = remoteConfig.getString("on_device_validated_langs").ifBlank { "en,ko" }
+        val langsRaw = remoteConfig.getString("on_device_validated_langs").ifBlank { "en,fr,es,de,pt" }
         val langs = langsRaw.split(",").map { it.trim().lowercase() }.filter { it.isNotBlank() }
         val policy = remoteConfig.getString("routing_policy").ifBlank { "smart" }
         val template = remoteConfig.getString("translation_prompt_template").ifBlank {
-            "You are a live speech interpreter. Translate the SPEECH from {SRC} to {TGT}.\nRules: Output ONLY the translation. No quotes, no notes, no transliteration.\nKeep names, numbers, and amounts exactly. Keep it natural and spoken, not formal.\nIf the speech is already in {TGT}, return it unchanged.\nRecent context (for meaning only, do not translate): {CONTEXT}\nSPEECH: {TEXT}"
+            "You are a live speech interpreter and translator.\nTask:\n1. Contextually repair any obvious speech recognition transcription errors in the input SPEECH using recent context.\n2. If the input SPEECH is background noise, gibberish, an accidental fragment, or not a real coherent utterance, output EXACTLY the token <SKIP> and nothing else.\n3. Otherwise, translate the repaired speech from {SRC} to {TGT}.\nRules: Output ONLY the translation (or <SKIP>). No quotes, no explanations, no notes, no markdown. Keep names, numbers, and amounts intact. Keep the phrasing natural and spoken. If already in {TGT}, output the text unchanged.\nRecent context (for meaning only, do not translate): {CONTEXT}\nSPEECH: {TEXT}"
         }
         val maxContext = remoteConfig.getLong("max_context_lines").toInt().coerceIn(0, 5)
 
         _configValues.value = RemoteConfigValues(
             cloudModelName = model,
-            onDeviceValidatedLangs = if (langs.isNotEmpty()) langs else listOf("en", "ko"),
+            onDeviceValidatedLangs = if (langs.isNotEmpty()) langs else listOf("en", "fr", "es", "de", "pt"),
             routingPolicy = policy,
             promptTemplate = template,
             maxContextLines = if (maxContext > 0) maxContext else 2

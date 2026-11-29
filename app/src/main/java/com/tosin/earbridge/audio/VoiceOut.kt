@@ -55,6 +55,7 @@ class VoiceOut(
 
     var onSpeechStart: (() -> Unit)? = null
     var onSpeechDone: (() -> Unit)? = null
+    var onReplyPlaybackDone: (() -> Unit)? = null
 
     // Track active file syntheses
     private val synthCompletions = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
@@ -90,20 +91,41 @@ class VoiceOut(
     private fun setupProgressListener() {
         tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {
+                if (utteranceId?.startsWith("reply_synth_") == true) {
+                    // Synthesis to file must NOT trigger onSpeechStart or change _isSpeaking
+                    return
+                }
                 _isSpeaking.value = true
                 onSpeechStart?.invoke()
             }
 
             override fun onDone(utteranceId: String?) {
-                utteranceId?.let { synthCompletions.remove(it)?.complete(true) }
+                if (utteranceId?.startsWith("reply_synth_") == true) {
+                    utteranceId.let { synthCompletions.remove(it)?.complete(true) }
+                    // Synthesis to file must NOT trigger onSpeechDone or change _isSpeaking
+                    return
+                }
+                val wasReply = isReplyModeActive
+                isReplyModeActive = false
                 _isSpeaking.value = false
                 onSpeechDone?.invoke()
+                if (wasReply) {
+                    onReplyPlaybackDone?.invoke()
+                }
             }
 
             override fun onError(utteranceId: String?) {
-                utteranceId?.let { synthCompletions.remove(it)?.complete(false) }
+                if (utteranceId?.startsWith("reply_synth_") == true) {
+                    utteranceId.let { synthCompletions.remove(it)?.complete(false) }
+                    return
+                }
+                val wasReply = isReplyModeActive
+                isReplyModeActive = false
                 _isSpeaking.value = false
                 onSpeechDone?.invoke()
+                if (wasReply) {
+                    onReplyPlaybackDone?.invoke()
+                }
             }
         })
     }
@@ -239,6 +261,7 @@ class VoiceOut(
                     _isSpeaking.value = false
                     isReplyModeActive = false
                     onSpeechDone?.invoke()
+                    onReplyPlaybackDone?.invoke()
                 }
 
                 mediaPlayer.setOnErrorListener { mp, _, _ ->
@@ -247,6 +270,7 @@ class VoiceOut(
                     _isSpeaking.value = false
                     isReplyModeActive = false
                     onSpeechDone?.invoke()
+                    onReplyPlaybackDone?.invoke()
                     true
                 }
 
@@ -257,6 +281,7 @@ class VoiceOut(
                 _isSpeaking.value = false
                 isReplyModeActive = false
                 onSpeechDone?.invoke()
+                onReplyPlaybackDone?.invoke()
             }
         }
     }

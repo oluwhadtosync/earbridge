@@ -13,10 +13,12 @@ import com.google.firebase.ai.OnDeviceModelOption
 import com.google.firebase.ai.OnDeviceModelStatus
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.GenerativeBackend
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 data class NanoDownloadProgress(
@@ -37,6 +39,21 @@ class OnDeviceManager(
 
     private val _downloadProgress = MutableStateFlow(NanoDownloadProgress())
     val downloadProgress: StateFlow<NanoDownloadProgress> = _downloadProgress.asStateFlow()
+
+    private var hasTriggeredAutoDownload = false
+
+    val bytesDownloaded: Long
+        get() = _downloadProgress.value.bytesDownloaded
+
+    fun triggerDownloadIfNeeded(scope: CoroutineScope) {
+        if (hasTriggeredAutoDownload) return
+        if (_status.value == "DOWNLOADABLE" && !_downloadProgress.value.isDownloading) {
+            hasTriggeredAutoDownload = true
+            scope.launch {
+                downloadModel()
+            }
+        }
+    }
 
     // Reference model used for on-device extension queries and downloading
     private var extensionModel: GenerativeModel? = null

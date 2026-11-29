@@ -71,4 +71,12 @@ class PromptBuilderTest {
         val raw = "Translation: \"Bawo ni o ṣe wa?\""
         assertEquals("Bawo ni o ṣe wa?", PromptBuilder.cleanTranslationOutput(raw))
     }
+
+    @Test
+    fun testCleanTranslationOutput_skipToken() {
+        assertEquals("<SKIP>", PromptBuilder.cleanTranslationOutput("<SKIP>"))
+        assertEquals("<SKIP>", PromptBuilder.cleanTranslationOutput("<SKIP> "))
+        assertEquals("<SKIP>", PromptBuilder.cleanTranslationOutput("Translation: <SKIP>"))
+        assertEquals("<SKIP>", PromptBuilder.cleanTranslationOutput("```\n<SKIP>\n```"))
+    }
 }

@@ -106,4 +106,20 @@ object SpeechEngineUtils {
             )
         }
     }
+
+    /**
+     * Filters out low-confidence utterances, short noise fragments (< 2 chars),
+     * and wake words ("hey google", "ok google").
+     */
+    fun shouldDropUtterance(text: String, confidence: Float?): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.length < 2) return true
+        if (confidence != null && confidence in 0.0f..1.0f && confidence < 0.4f) return true
+
+        val lower = trimmed.lowercase()
+        if (lower == "hey google" || lower == "ok google") return true
+        if (lower.startsWith("hey google ") || lower.startsWith("ok google ")) return true
+
+        return false
+    }
 }

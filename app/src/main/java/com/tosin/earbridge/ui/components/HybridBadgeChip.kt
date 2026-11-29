@@ -57,8 +57,24 @@ fun HybridBadgeChip(
 
     val label = when {
         isOffline -> "Offline · Nano · ${latencyMs}ms"
-        source == HybridSource.ON_DEVICE -> "On-device · Nano · ${latencyMs}ms"
-        else -> "Cloud · Gemini · ${latencyMs}ms"
+        routeReason.contains("kept private", ignoreCase = true) ->
+            "On-device · kept private · ${latencyMs}ms"
+        routeReason.contains("redacted on-device", ignoreCase = true) ->
+            "Cloud · redacted on-device · ${latencyMs}ms"
+        routeReason.contains("Gemini Nano not supported", ignoreCase = true) || routeReason.contains("Nano unavailable", ignoreCase = true) ->
+            "Cloud · fallback: Nano unavailable · ${latencyMs}ms"
+        routeReason.contains("Nano downloading", ignoreCase = true) ->
+            "Cloud · fallback: Nano downloading · ${latencyMs}ms"
+        routeReason.contains("low-resource", ignoreCase = true) ->
+            "Cloud · low-resource language · ${latencyMs}ms"
+        routeReason.contains("language not supported on-device", ignoreCase = true) ->
+            "Cloud · fallback: language not on-device · ${latencyMs}ms"
+        routeReason.contains("recovered via Cloud fallback", ignoreCase = true) ->
+            "Cloud · fallback: recovered · ${latencyMs}ms"
+        source == HybridSource.ON_DEVICE ->
+            "On-device · Nano · private · ${latencyMs}ms"
+        else ->
+            "Cloud · Gemini · ${latencyMs}ms"
     }
 
     Surface(

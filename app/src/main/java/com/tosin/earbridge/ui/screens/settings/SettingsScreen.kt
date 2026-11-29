@@ -171,6 +171,58 @@ fun SettingsScreen(
                             }
                         )
                     }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    // Pause mic while translation plays (Earbuds feedback loop setting)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Pause mic while translation plays", fontWeight = FontWeight.SemiBold)
+                            Text(
+                                "Pauses recognition when earbuds are connected (always paused on speaker)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = settings.pauseOnEarbuds,
+                            onCheckedChange = { checked ->
+                                scope.launch {
+                                    container.userPreferencesRepository.updatePauseOnEarbuds(checked)
+                                }
+                            }
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    // Enhanced mic (noise reduction) feature flag
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Enhanced mic (noise reduction)", fontWeight = FontWeight.SemiBold)
+                            Text(
+                                "Hardware acoustic echo canceler, noise suppressor & energy VAD pipe (API 33+)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = settings.enhancedMic,
+                            onCheckedChange = { checked ->
+                                scope.launch {
+                                    container.userPreferencesRepository.updateEnhancedMic(checked)
+                                }
+                            }
+                        )
+                    }
                 }
             }
 

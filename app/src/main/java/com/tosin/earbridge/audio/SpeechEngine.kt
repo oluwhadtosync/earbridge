@@ -11,6 +11,9 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.tosin.earbridge.data.local.UserPreferencesRepository
+import com.tosin.earbridge.data.model.MessageDirection
+import com.tosin.earbridge.data.model.Utterance
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -22,18 +25,29 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.min
 
-class SpeechEngine(private val context: Context) {
+class SpeechEngine(
+    private val context: Context,
+    private val userPreferencesRepository: UserPreferencesRepository? = null
+) {
     private val tag = "SpeechEngine"
     private val scope = CoroutineScope(Dispatchers.Main.immediate + Job())
 
+    companion object {
+        // Cache on-device recognition support once per language per app run
+        val onDeviceSupportCache = ConcurrentHashMap<String, Boolean>()
+    }
+
     private var speechRecognizer: SpeechRecognizer? = null
     private var currentLanguageCode: String = "fr"
+    private var currentDirection: MessageDirection = MessageDirection.LISTEN
     private var isUsingOnDeviceRecognizer = false
     private var hasRetriedWithCloudForFatal = false
     private var downloadTriggeredLanguages = mutableSetOf<String>()
+    private var useSegmentedSession = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
 
     @Volatile
     private var isListeningEnabled = false
@@ -41,11 +55,20 @@ class SpeechEngine(private val context: Context) {
     @Volatile
     private var isPausedForPlayback = false
 
+    @Volatile
+    private var isOneShot = false
+
     private val generationCounter = AtomicLong(0)
     private var currentActiveGeneration = 0L
 
     private var consecutiveTransientFailures = 0
     private var restartJob: Job? = null
+    private var oneShotTimeoutJob: Job? = null
+
+    private var cachedBiasingStrings: List<String> = emptyList()
+    private var isEnhancedMicEnabled = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+    private var enhancedMicRejectedByRecognizer = false
+    private var cleanMicSource: CleanMicSource? = null
 
     private val _partialText = MutableStateFlow("")
     val partialText: StateFlow<String> = _partialText.asStateFlow()
@@ -53,8 +76,8 @@ class SpeechEngine(private val context: Context) {
     private val _isListening = MutableStateFlow(false)
     val isListening: StateFlow<Boolean> = _isListening.asStateFlow()
 
-    private val _finalUtterance = MutableSharedFlow<String>(extraBufferCapacity = 10)
-    val finalUtterance: SharedFlow<String> = _finalUtterance.asSharedFlow()
+    private val _finalUtterance = MutableSharedFlow<Utterance>(extraBufferCapacity = 10)
+    val finalUtterance: SharedFlow<Utterance> = _finalUtterance.asSharedFlow()
 
     private val _engineStatus = MutableStateFlow("Idle")
     val engineStatus: StateFlow<String> = _engineStatus.asStateFlow()
@@ -62,9 +85,30 @@ class SpeechEngine(private val context: Context) {
     private val _lastError = MutableStateFlow<SpeechError?>(null)
     val lastError: StateFlow<SpeechError?> = _lastError.asStateFlow()
 
-    fun startListening(languageCode: String) {
+    init {
+        if (userPreferencesRepository != null) {
+            scope.launch {
+                userPreferencesRepository.settingsFlow.collect { settings ->
+                    cachedBiasingStrings = settings.biasingStrings
+                    isEnhancedMicEnabled = settings.enhancedMic
+                }
+            }
+        }
+    }
+
+    fun startListening(
+        languageCode: String,
+        direction: MessageDirection = MessageDirection.LISTEN,
+        isOneShot: Boolean = false,
+        timeoutMs: Long? = null
+    ) {
+        _engineStatus.value = "Starting…"
         scope.launch(Dispatchers.Main.immediate) {
+            val wasListening = isListeningEnabled && speechRecognizer != null
+            val oldLang = currentLanguageCode
             currentLanguageCode = languageCode
+            currentDirection = direction
+            this@SpeechEngine.isOneShot = isOneShot
             isListeningEnabled = true
             isPausedForPlayback = false
             hasRetriedWithCloudForFatal = false
@@ -80,18 +124,57 @@ class SpeechEngine(private val context: Context) {
                 Log.w(tag, "Failed to start EarBridgeListeningService: ${e.message}")
             }
 
+            oneShotTimeoutJob?.cancel()
+            if (isOneShot && timeoutMs != null && timeoutMs > 0) {
+                oneShotTimeoutJob = scope.launch(Dispatchers.Main.immediate) {
+                    delay(timeoutMs)
+                    if (this@SpeechEngine.isOneShot && isListeningEnabled) {
+                        Log.i(tag, "One-shot listening timeout reached (${timeoutMs}ms)")
+                        stopListening()
+                    }
+                }
+            }
+
+            if (wasListening && oldLang != languageCode) {
+                switchLanguageWhileListening(languageCode)
+            } else {
+                evaluateAndStartRecognizer()
+            }
+        }
+    }
+
+    private fun switchLanguageWhileListening(newLanguageCode: String) {
+        val bcp47 = SpeechEngineUtils.toBcp47(newLanguageCode)
+        val targetIsOnDevice = onDeviceSupportCache[bcp47] == true && !hasRetriedWithCloudForFatal
+
+        if (targetIsOnDevice == isUsingOnDeviceRecognizer && speechRecognizer != null) {
+            // Recognizer type did not change: reuse instance!
+            try {
+                speechRecognizer?.cancel()
+            } catch (e: Exception) {
+                Log.w(tag, "Cancel on switch language warning: ${e.message}")
+            }
+            startListeningSession()
+        } else {
+            // Recognizer type changed: re-evaluate and create corresponding recognizer
             evaluateAndStartRecognizer()
         }
     }
 
     fun stopListening() {
+        if (!isListeningEnabled && speechRecognizer == null) {
+            return
+        }
         scope.launch(Dispatchers.Main.immediate) {
+            if (!isListeningEnabled && speechRecognizer == null) return@launch
             isListeningEnabled = false
             isPausedForPlayback = false
+            isOneShot = false
             _isListening.value = false
             _partialText.value = ""
             _engineStatus.value = "Stopped"
             restartJob?.cancel()
+            oneShotTimeoutJob?.cancel()
             generationCounter.incrementAndGet()
 
             try {
@@ -103,8 +186,11 @@ class SpeechEngine(private val context: Context) {
                 Log.w(tag, "Error stopping recognizer: ${e.message}")
             }
 
+            cleanMicSource?.stop()
+            cleanMicSource = null
+
             try {
-                EarBridgeListeningService.stop(context)
+                context.stopService(Intent(context, EarBridgeListeningService::class.java))
             } catch (e: Exception) {
                 Log.w(tag, "Failed to stop EarBridgeListeningService: ${e.message}")
             }
@@ -112,7 +198,7 @@ class SpeechEngine(private val context: Context) {
     }
 
     fun retryListening() {
-        startListening(currentLanguageCode)
+        startListening(currentLanguageCode, currentDirection, isOneShot)
     }
 
     fun pauseForPlayback() {
@@ -144,51 +230,93 @@ class SpeechEngine(private val context: Context) {
         val bcp47 = SpeechEngineUtils.toBcp47(currentLanguageCode)
         val isStandardAvailable = SpeechRecognizer.isRecognitionAvailable(context)
 
-        // API 33+: Check on-device recognition support
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val checkIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, bcp47)
-            }
+        // If we already tested on-device support for this language during this app run, use cache
+        val cachedSupport = onDeviceSupportCache[bcp47]
+        if (cachedSupport != null) {
+            isUsingOnDeviceRecognizer = cachedSupport && !hasRetriedWithCloudForFatal
+            recreateRecognizerAndStart()
+            return
+        }
 
-            val tempRecognizer = speechRecognizer ?: try {
+        // API 33+: Check on-device recognition support using a dedicated check recognizer
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val checkRecognizer = try {
                 SpeechRecognizer.createSpeechRecognizer(context)
             } catch (e: Exception) {
                 null
             }
 
-            if (tempRecognizer != null) {
+            if (checkRecognizer != null) {
+                var callbackReceived = false
+                val timeoutJob = scope.launch(Dispatchers.Main.immediate) {
+                    delay(1500)
+                    if (!callbackReceived) {
+                        callbackReceived = true
+                        try { checkRecognizer.destroy() } catch (_: Exception) {}
+                        onDeviceSupportCache[bcp47] = false
+                        isUsingOnDeviceRecognizer = false
+                        if (isListeningEnabled) {
+                            recreateRecognizerAndStart()
+                        }
+                    }
+                }
+
+                val checkIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, bcp47)
+                }
+
                 val executor = ContextCompat.getMainExecutor(context)
-                tempRecognizer.checkRecognitionSupport(
+                checkRecognizer.checkRecognitionSupport(
                     checkIntent,
                     executor,
                     object : RecognitionSupportCallback {
                         override fun onSupportResult(recognitionSupport: RecognitionSupport) {
+                            if (callbackReceived) return
+                            callbackReceived = true
+                            timeoutJob.cancel()
+                            try { checkRecognizer.destroy() } catch (_: Exception) {}
+
                             val installed = recognitionSupport.installedOnDeviceLanguages
                             val supported = recognitionSupport.supportedOnDeviceLanguages
 
-                            val isInstalled = installed.any { it.equals(bcp47, ignoreCase = true) || it.startsWith(currentLanguageCode, ignoreCase = true) }
-                            val isSupported = supported.any { it.equals(bcp47, ignoreCase = true) || it.startsWith(currentLanguageCode, ignoreCase = true) }
+                            val isInstalled = installed.any {
+                                it.equals(bcp47, ignoreCase = true) || it.startsWith(currentLanguageCode, ignoreCase = true)
+                            }
+                            val isSupported = supported.any {
+                                it.equals(bcp47, ignoreCase = true) || it.startsWith(currentLanguageCode, ignoreCase = true)
+                            }
 
-                            if (isInstalled && !hasRetriedWithCloudForFatal) {
-                                isUsingOnDeviceRecognizer = true
-                            } else {
-                                isUsingOnDeviceRecognizer = false
-                                if (isSupported && !downloadTriggeredLanguages.contains(bcp47)) {
-                                    downloadTriggeredLanguages.add(bcp47)
-                                    try {
-                                        tempRecognizer.triggerModelDownload(checkIntent)
-                                        Log.i(tag, "Triggered model download for $bcp47")
-                                    } catch (e: Exception) {
-                                        Log.w(tag, "Trigger model download warning: ${e.message}")
-                                    }
+                            if (isSupported && !isInstalled && !downloadTriggeredLanguages.contains(bcp47)) {
+                                downloadTriggeredLanguages.add(bcp47)
+                                try {
+                                    val triggerRec = SpeechRecognizer.createSpeechRecognizer(context)
+                                    triggerRec.triggerModelDownload(checkIntent)
+                                    triggerRec.destroy()
+                                    Log.i(tag, "Triggered model download for $bcp47")
+                                } catch (e: Exception) {
+                                    Log.w(tag, "Trigger model download warning: ${e.message}")
                                 }
                             }
-                            recreateRecognizerAndStart()
+
+                            val installedResult = isInstalled && !hasRetriedWithCloudForFatal
+                            onDeviceSupportCache[bcp47] = installedResult
+                            isUsingOnDeviceRecognizer = installedResult
+                            if (isListeningEnabled) {
+                                recreateRecognizerAndStart()
+                            }
                         }
 
                         override fun onError(errorCode: Int) {
+                            if (callbackReceived) return
+                            callbackReceived = true
+                            timeoutJob.cancel()
+                            try { checkRecognizer.destroy() } catch (_: Exception) {}
+
+                            onDeviceSupportCache[bcp47] = false
                             isUsingOnDeviceRecognizer = false
-                            recreateRecognizerAndStart()
+                            if (isListeningEnabled) {
+                                recreateRecognizerAndStart()
+                            }
                         }
                     }
                 )
@@ -208,6 +336,7 @@ class SpeechEngine(private val context: Context) {
             return
         }
 
+        onDeviceSupportCache[bcp47] = false
         isUsingOnDeviceRecognizer = false
         recreateRecognizerAndStart()
     }
@@ -238,6 +367,9 @@ class SpeechEngine(private val context: Context) {
     private fun startListeningSession() {
         if (!isListeningEnabled || isPausedForPlayback) return
 
+        cleanMicSource?.stop()
+        cleanMicSource = null
+
         val recognizer = speechRecognizer ?: return
         val bcp47 = SpeechEngineUtils.toBcp47(currentLanguageCode)
 
@@ -249,8 +381,37 @@ class SpeechEngine(private val context: Context) {
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             putExtra("android.speech.extras.SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS", 1500L)
             putExtra("android.speech.extras.SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS", 1500L)
+
             if (isUsingOnDeviceRecognizer) {
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            }
+
+            // On API 33+, try segmented session to reduce restart beeps
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && useSegmentedSession && !isOneShot) {
+                putExtra("android.speech.extra.SEGMENTED_SESSION", true)
+            }
+
+            // On API 33+, pass biasing strings from user preferences
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && cachedBiasingStrings.isNotEmpty()) {
+                putStringArrayListExtra("android.speech.extra.BIASING_STRINGS", ArrayList(cachedBiasingStrings))
+            }
+
+            // Cleaner audio input pipe on API 33+
+            if (isEnhancedMicEnabled && !enhancedMicRejectedByRecognizer && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                try {
+                    val mic = CleanMicSource(context)
+                    val pfd = mic.start()
+                    if (pfd != null) {
+                        cleanMicSource = mic
+                        putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, pfd)
+                        putExtra("android.speech.extra.AUDIO_SOURCE_CHANNEL_COUNT", 1)
+                        putExtra("android.speech.extra.AUDIO_SOURCE_ENCODING", android.media.AudioFormat.ENCODING_PCM_16BIT)
+                        putExtra("android.speech.extra.AUDIO_SOURCE_SAMPLING_RATE", 16000)
+                        Log.i(tag, "CleanMicSource audio pipe attached to recognizer intent")
+                    }
+                } catch (e: Exception) {
+                    Log.w(tag, "CleanMicSource attachment error: ${e.message}")
+                }
             }
         }
 
@@ -290,31 +451,19 @@ class SpeechEngine(private val context: Context) {
             if (generation != currentActiveGeneration) return
             val bcp47 = SpeechEngineUtils.toBcp47(currentLanguageCode)
             Log.w(tag, "Speech recognition error: $error on generation $generation")
+
+            // If segmented session caused an error on this device, fall back to normal loop
+            if (useSegmentedSession) {
+                Log.w(tag, "Segmented session failed ($error), falling back to standard restart loop")
+                useSegmentedSession = false
+            }
+
             handleFailure(error, bcp47)
         }
 
         override fun onResults(results: Bundle?) {
             if (generation != currentActiveGeneration) return
-            consecutiveTransientFailures = 0
-            _lastError.value = null
-
-            val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-            val recognizedText = matches?.firstOrNull()?.trim() ?: ""
-
-            if (recognizedText.isNotBlank()) {
-                Log.i(tag, "Recognized final utterance: $recognizedText")
-                _partialText.value = ""
-                _finalUtterance.tryEmit(recognizedText)
-            }
-
-            // Continuous loop: seamlessly restart listening on the existing instance
-            if (isListeningEnabled && !isPausedForPlayback) {
-                restartJob?.cancel()
-                restartJob = scope.launch(Dispatchers.Main.immediate) {
-                    delay(150)
-                    startListeningSession()
-                }
-            }
+            handleResultsBundle(results, isSegment = false)
         }
 
         override fun onPartialResults(partialResults: Bundle?) {
@@ -328,16 +477,81 @@ class SpeechEngine(private val context: Context) {
         }
 
         override fun onEvent(eventType: Int, params: Bundle?) {}
+
+        override fun onSegmentResults(segmentResults: Bundle) {
+            if (generation != currentActiveGeneration) return
+            handleResultsBundle(segmentResults, isSegment = true)
+        }
+
+        override fun onEndOfSegmentedSession() {
+            if (generation != currentActiveGeneration) return
+            if (isListeningEnabled && !isPausedForPlayback && !isOneShot) {
+                startListeningSession()
+            }
+        }
+    }
+
+    private fun handleResultsBundle(results: Bundle?, isSegment: Boolean) {
+        consecutiveTransientFailures = 0
+        _lastError.value = null
+
+        val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+        val recognizedText = matches?.firstOrNull()?.trim() ?: ""
+
+        val confidences = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
+        val confidence = confidences?.firstOrNull()
+
+        if (recognizedText.isNotBlank()) {
+            if (SpeechEngineUtils.shouldDropUtterance(recognizedText, confidence)) {
+                Log.d(tag, "Dropped utterance: '$recognizedText' (confidence=$confidence)")
+            } else {
+                Log.i(tag, "Accepted final utterance: $recognizedText")
+                _partialText.value = ""
+                _finalUtterance.tryEmit(
+                    Utterance(
+                        text = recognizedText,
+                        langCode = currentLanguageCode,
+                        direction = currentDirection
+                    )
+                )
+
+                if (isOneShot) {
+                    stopListening()
+                    return
+                }
+            }
+        }
+
+        // Restart loop if not a segmented stream and continuous listening is still active
+        if (!isSegment && isListeningEnabled && !isPausedForPlayback && !isOneShot) {
+            restartJob?.cancel()
+            restartJob = scope.launch(Dispatchers.Main.immediate) {
+                delay(150)
+                startListeningSession()
+            }
+        }
     }
 
     private fun handleFailure(errorCode: Int, languageTag: String) {
+        // If recognizer rejected EXTRA_AUDIO_SOURCE, fall back to normal mic automatically
+        if (cleanMicSource != null) {
+            Log.w(tag, "Speech recognizer rejected EXTRA_AUDIO_SOURCE ($errorCode). Falling back to normal mic automatically.")
+            enhancedMicRejectedByRecognizer = true
+            cleanMicSource?.stop()
+            cleanMicSource = null
+            if (isListeningEnabled && !isPausedForPlayback) {
+                startListeningSession()
+                return
+            }
+        }
+
         val category = SpeechEngineUtils.classifyError(errorCode)
         val speechError = SpeechEngineUtils.getFriendlyErrorMessage(errorCode, languageTag)
 
         when (category) {
             SpeechEngineUtils.ErrorCategory.BENIGN -> {
                 // Restart quietly without incrementing failure counter or alarming user
-                if (isListeningEnabled && !isPausedForPlayback) {
+                if (isListeningEnabled && !isPausedForPlayback && !isOneShot) {
                     _engineStatus.value = "Ready for speech"
                     restartJob?.cancel()
                     restartJob = scope.launch(Dispatchers.Main.immediate) {

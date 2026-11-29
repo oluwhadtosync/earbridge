@@ -11,9 +11,12 @@ import com.tosin.earbridge.data.model.HybridSource
 import com.tosin.earbridge.data.model.MessageDirection
 import com.tosin.earbridge.data.model.TranslationLine
 import com.tosin.earbridge.data.model.TranslationSession
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.tasks.await
 
 class FirestoreHistoryRepository {
@@ -36,12 +39,12 @@ class FirestoreHistoryRepository {
         }
     }
 
-    private fun getUserId(): String {
-        return auth.currentUser?.uid ?: "anonymous_offline_user"
-    }
-
     suspend fun saveSession(session: TranslationSession) {
-        val uid = getUserId()
+        val uid = ensureAnonymousAuth() ?: run {
+            Log.i(tag, "No authenticated uid; keeping session ${session.id} local")
+            return
+        }
+
         try {
             val sessionDoc = firestore.collection("users").document(uid)
                 .collection("sessions").document(session.id)
@@ -85,7 +88,11 @@ class FirestoreHistoryRepository {
     }
 
     suspend fun addLineToSession(sessionId: String, line: TranslationLine) {
-        val uid = getUserId()
+        val uid = ensureAnonymousAuth() ?: run {
+            Log.i(tag, "No authenticated uid; keeping line ${line.id} local")
+            return
+        }
+
         try {
             val sessionDoc = firestore.collection("users").document(uid)
                 .collection("sessions").document(sessionId)
@@ -110,43 +117,60 @@ class FirestoreHistoryRepository {
         }
     }
 
-    fun observeSessions(): Flow<List<TranslationSession>> = callbackFlow {
-        val uid = getUserId()
-        val registration = firestore.collection("users").document(uid)
-            .collection("sessions")
-            .orderBy("createdAt", Query.Direction.DESCENDING)
-            .addSnapshotListener { snapshot, error ->
-                if (error != null) {
-                    Log.w(tag, "Observe sessions snapshot error: ${error.message}")
-                    trySend(emptyList())
-                    return@addSnapshotListener
-                }
-                val list = snapshot?.documents?.mapNotNull { doc ->
-                    try {
-                        val createdAtTs = doc.getTimestamp("createdAt")
-                        val createdAtMs = createdAtTs?.toDate()?.time ?: System.currentTimeMillis()
-                        TranslationSession(
-                            id = doc.id,
-                            createdAt = createdAtMs,
-                            srcLang = doc.getString("srcLang") ?: "fr",
-                            tgtLang = doc.getString("tgtLang") ?: "en",
-                            title = doc.getString("title") ?: "Live Translation",
-                            deviceLines = doc.getLong("deviceLines")?.toInt() ?: 0,
-                            cloudLines = doc.getLong("cloudLines")?.toInt() ?: 0,
-                            avgDeviceMs = doc.getLong("avgDeviceMs") ?: 0L,
-                            avgCloudMs = doc.getLong("avgCloudMs") ?: 0L
-                        )
-                    } catch (e: Exception) {
-                        null
-                    }
-                } ?: emptyList()
-                trySend(list)
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun observeSessions(): Flow<List<TranslationSession>> {
+        val authFlow: Flow<String?> = callbackFlow {
+            val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
+                trySend(firebaseAuth.currentUser?.uid)
             }
-        awaitClose { registration.remove() }
+            auth.addAuthStateListener(listener)
+            trySend(auth.currentUser?.uid)
+            awaitClose { auth.removeAuthStateListener(listener) }
+        }
+
+        return authFlow.flatMapLatest { uid ->
+            if (uid == null) {
+                flowOf(emptyList())
+            } else {
+                callbackFlow {
+                    val registration = firestore.collection("users").document(uid)
+                        .collection("sessions")
+                        .orderBy("createdAt", Query.Direction.DESCENDING)
+                        .addSnapshotListener { snapshot, error ->
+                            if (error != null) {
+                                Log.w(tag, "Observe sessions snapshot error: ${error.message}")
+                                trySend(emptyList())
+                                return@addSnapshotListener
+                            }
+                            val list = snapshot?.documents?.mapNotNull { doc ->
+                                try {
+                                    val createdAtTs = doc.getTimestamp("createdAt")
+                                    val createdAtMs = createdAtTs?.toDate()?.time ?: System.currentTimeMillis()
+                                    TranslationSession(
+                                        id = doc.id,
+                                        createdAt = createdAtMs,
+                                        srcLang = doc.getString("srcLang") ?: "fr",
+                                        tgtLang = doc.getString("tgtLang") ?: "en",
+                                        title = doc.getString("title") ?: "Live Translation",
+                                        deviceLines = doc.getLong("deviceLines")?.toInt() ?: 0,
+                                        cloudLines = doc.getLong("cloudLines")?.toInt() ?: 0,
+                                        avgDeviceMs = doc.getLong("avgDeviceMs") ?: 0L,
+                                        avgCloudMs = doc.getLong("avgCloudMs") ?: 0L
+                                    )
+                                } catch (e: Exception) {
+                                    null
+                                }
+                            } ?: emptyList()
+                            trySend(list)
+                        }
+                    awaitClose { registration.remove() }
+                }
+            }
+        }
     }
 
     suspend fun getSessionWithLines(sessionId: String): TranslationSession? {
-        val uid = getUserId()
+        val uid = ensureAnonymousAuth() ?: return null
         return try {
             val sessionDoc = firestore.collection("users").document(uid)
                 .collection("sessions").document(sessionId).get().await()
@@ -203,7 +227,7 @@ class FirestoreHistoryRepository {
     }
 
     suspend fun deleteSession(sessionId: String) {
-        val uid = getUserId()
+        val uid = ensureAnonymousAuth() ?: return
         try {
             val sessionDoc = firestore.collection("users").document(uid)
                 .collection("sessions").document(sessionId)

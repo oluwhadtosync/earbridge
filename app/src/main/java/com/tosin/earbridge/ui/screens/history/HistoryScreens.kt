@@ -24,6 +24,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
@@ -213,6 +214,8 @@ fun SessionDetailScreen(
     var session by remember { mutableStateOf<TranslationSession?>(null) }
     var isLoading by remember { mutableStateOf(true) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var summaryText by remember { mutableStateOf<String?>(null) }
+    var isSummarizing by remember { mutableStateOf(false) }
 
     LaunchedEffect(sessionId) {
         isLoading = true
@@ -299,6 +302,62 @@ fun SessionDetailScreen(
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                // On-device Session Summary
+                item {
+                    Card(
+                        shape = RoundedCornerShape(12.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        imageVector = Icons.Default.Description,
+                                        contentDescription = null,
+                                        tint = NanoGreen,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = "Session Summary",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                                TextButton(
+                                    onClick = {
+                                        scope.launch {
+                                            isSummarizing = true
+                                            summaryText = session?.let { container.translationRouter.summarizeSessionOnDevice(it) }
+                                            isSummarizing = false
+                                        }
+                                    },
+                                    enabled = !isSummarizing
+                                ) {
+                                    if (isSummarizing) {
+                                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                    } else {
+                                        Text(if (summaryText == null) "Summarize (On-device)" else "Refresh")
+                                    }
+                                }
+                            }
+                            if (summaryText != null) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text(
+                                    text = summaryText!!,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+
                 items(session!!.lines, key = { it.id }) { line ->
                     TranscriptBubble(line = line)
                 }
