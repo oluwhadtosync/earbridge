@@ -108,6 +108,11 @@ class HomeViewModel(
         viewModelScope.launch {
             container.speechEngine.finalUtterance.collect { utterance ->
                 if (utterance.text.isBlank()) return@collect
+                // Ignore utterance if listening has been stopped and reply is idle
+                if (!container.speechEngine.isListening.value && _replyState.value is ReplyState.Idle) {
+                    Log.i(tag, "Dropping utterance because listening has stopped: '${utterance.text}'")
+                    return@collect
+                }
                 processUtterance(utterance)
             }
         }

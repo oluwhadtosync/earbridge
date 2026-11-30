@@ -48,11 +48,12 @@ class CleanMicSource(private val context: Context) {
         const val CHANNEL_CONFIG = AudioFormat.CHANNEL_IN_MONO
         const val AUDIO_FORMAT = AudioFormat.ENCODING_PCM_16BIT
         private const val FRAME_SIZE_SAMPLES = 320 // 20 ms at 16 kHz
-        private const val VAD_RMS_THRESHOLD = 200.0
+        private const val VAD_SPEECH_RMS_THRESHOLD = 500.0 // Requires clear, obvious speech
         private const val HANGOVER_FRAMES_COUNT = 15 // 15 * 20 ms = 300 ms hangover
         private const val SILENCE_FRAMES_TO_END_UTTERANCE = 35 // 35 * 20 ms = 700 ms silence
         private const val MAX_UTTERANCE_FRAMES = 750 // 750 * 20 ms = 15 s max
-        private const val MIN_UTTERANCE_BYTES = 12800 // 400 ms at 16 kHz 16-bit mono
+        private const val MIN_UTTERANCE_BYTES = 16000 // 500 ms at 16 kHz 16-bit mono
+        private const val MIN_SPEECH_FRAMES_IN_UTTERANCE = 8 // At least 160 ms of verified voice energy
     }
 
     @SuppressLint("MissingPermission")
@@ -138,13 +139,16 @@ class CleanMicSource(private val context: Context) {
                 val audioBuffer = ShortArray(FRAME_SIZE_SAMPLES)
                 val byteBuffer = ByteBuffer.allocate(FRAME_SIZE_SAMPLES * 2).order(ByteOrder.LITTLE_ENDIAN)
                 val silenceBytes = ByteArray(FRAME_SIZE_SAMPLES * 2)
+                val attenuatedBytes = ByteArray(FRAME_SIZE_SAMPLES * 2)
                 var hangoverFrames = 0
+                var consecutiveSpeechFrames = 0
 
                 // VAD utterance tracking
                 var isUtteranceRecording = false
                 val utteranceBuffer = ByteArrayOutputStream()
                 var silenceFramesInUtterance = 0
                 var totalFramesInUtterance = 0
+                var speechFramesInUtterance = 0
 
                 try {
                     while (isRecording.get()) {
@@ -158,7 +162,14 @@ class CleanMicSource(private val context: Context) {
                         }
                         val rms = sqrt(sumSquare / samplesRead)
 
-                        val isSpeech = rms >= VAD_RMS_THRESHOLD
+                        if (rms >= VAD_SPEECH_RMS_THRESHOLD) {
+                            consecutiveSpeechFrames++
+                        } else {
+                            consecutiveSpeechFrames = 0
+                        }
+
+                        // Require at least 2 consecutive speech frames (40 ms) to eliminate click/tap noise
+                        val isSpeech = consecutiveSpeechFrames >= 2
                         if (isSpeech) {
                             hangoverFrames = HANGOVER_FRAMES_COUNT
                         } else if (hangoverFrames > 0) {
@@ -176,7 +187,14 @@ class CleanMicSource(private val context: Context) {
                                 }
                                 outputStream.write(byteBuffer.array(), 0, samplesRead * 2)
                             } else {
-                                outputStream.write(silenceBytes, 0, samplesRead * 2)
+                                // Instead of hard zeroing which causes ASR spectral cliff hallucination,
+                                // softly attenuate background noise floor by ~18 dB (divide by 8)
+                                for (i in 0 until samplesRead) {
+                                    val attenuated = (audioBuffer[i] / 8).toShort()
+                                    attenuatedBytes[i * 2] = (attenuated.toInt() and 0xFF).toByte()
+                                    attenuatedBytes[i * 2 + 1] = ((attenuated.toInt() shr 8) and 0xFF).toByte()
+                                }
+                                outputStream.write(attenuatedBytes, 0, samplesRead * 2)
                             }
                         }
 
@@ -187,6 +205,7 @@ class CleanMicSource(private val context: Context) {
                                 utteranceBuffer.reset()
                                 silenceFramesInUtterance = 0
                                 totalFramesInUtterance = 0
+                                speechFramesInUtterance = 0
                             } else {
                                 if (!isUtteranceRecording) {
                                     if (isSpeech) {
@@ -199,6 +218,7 @@ class CleanMicSource(private val context: Context) {
                                         utteranceBuffer.write(byteBuffer.array(), 0, samplesRead * 2)
                                         silenceFramesInUtterance = 0
                                         totalFramesInUtterance = 1
+                                        speechFramesInUtterance = 1
                                     }
                                 } else {
                                     totalFramesInUtterance++
@@ -210,6 +230,7 @@ class CleanMicSource(private val context: Context) {
 
                                     if (isSpeech) {
                                         silenceFramesInUtterance = 0
+                                        speechFramesInUtterance++
                                     } else {
                                         silenceFramesInUtterance++
                                     }
@@ -222,16 +243,17 @@ class CleanMicSource(private val context: Context) {
                                         val pcmBytes = utteranceBuffer.toByteArray()
                                         utteranceBuffer.reset()
 
-                                        if (pcmBytes.size >= MIN_UTTERANCE_BYTES) {
+                                        if (pcmBytes.size >= MIN_UTTERANCE_BYTES && speechFramesInUtterance >= MIN_SPEECH_FRAMES_IN_UTTERANCE) {
                                             val wavBytes = ConversationAudioUtils.buildWavBytes(pcmBytes, sampleRate = SAMPLE_RATE)
-                                            Log.i(tag, "VAD completed utterance: ${pcmBytes.size} bytes PCM -> ${wavBytes.size} bytes WAV")
+                                            Log.i(tag, "VAD completed utterance: ${pcmBytes.size} bytes PCM -> ${wavBytes.size} bytes WAV (speechFrames=$speechFramesInUtterance)")
                                             onVadClipReady?.invoke(wavBytes)
                                         } else {
-                                            Log.d(tag, "VAD clip dropped: too short (${pcmBytes.size} bytes < 400ms)")
+                                            Log.d(tag, "VAD clip dropped: not enough speech frames ($speechFramesInUtterance) or too short (${pcmBytes.size} bytes)")
                                         }
 
                                         silenceFramesInUtterance = 0
                                         totalFramesInUtterance = 0
+                                        speechFramesInUtterance = 0
                                     }
                                 }
                             }

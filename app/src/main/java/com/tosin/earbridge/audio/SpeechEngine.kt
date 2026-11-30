@@ -211,10 +211,9 @@ class SpeechEngine(
             _engineStatus.value = "Stopped"
             restartJob?.cancel()
             oneShotTimeoutJob?.cancel()
-            generationCounter.incrementAndGet()
+            currentActiveGeneration = generationCounter.incrementAndGet()
 
             try {
-                speechRecognizer?.stopListening()
                 speechRecognizer?.cancel()
                 speechRecognizer?.destroy()
                 speechRecognizer = null
@@ -502,8 +501,11 @@ class SpeechEngine(
     }
 
     private fun createListener(generation: Long): RecognitionListener = object : RecognitionListener {
+        private var hasRealSpeechInSession = false
+
         override fun onReadyForSpeech(params: Bundle?) {
             if (generation != currentActiveGeneration) return
+            hasRealSpeechInSession = false
             consecutiveTransientFailures = 0
             _engineStatus.value = "Ready for speech"
 
@@ -523,12 +525,18 @@ class SpeechEngine(
 
         override fun onBeginningOfSpeech() {
             if (generation != currentActiveGeneration) return
+            hasRealSpeechInSession = true
             consecutiveTransientFailures = 0
             _lastError.value = null
             _engineStatus.value = "Hearing speech…"
         }
 
-        override fun onRmsChanged(rmsdB: Float) {}
+        override fun onRmsChanged(rmsdB: Float) {
+            if (generation != currentActiveGeneration) return
+            if (rmsdB > 2.0f) {
+                hasRealSpeechInSession = true
+            }
+        }
 
         override fun onBufferReceived(buffer: ByteArray?) {}
 
@@ -568,15 +576,16 @@ class SpeechEngine(
         }
 
         override fun onResults(results: Bundle?) {
-            if (generation != currentActiveGeneration) return
-            handleResultsBundle(results, isSegment = false)
+            if (generation != currentActiveGeneration || !isListeningEnabled) return
+            handleResultsBundle(results, isSegment = false, hasRealSpeech = hasRealSpeechInSession)
         }
 
         override fun onPartialResults(partialResults: Bundle?) {
-            if (generation != currentActiveGeneration) return
+            if (generation != currentActiveGeneration || !isListeningEnabled) return
             val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             val partial = matches?.firstOrNull()?.trim() ?: ""
             if (partial.isNotBlank()) {
+                hasRealSpeechInSession = true
                 _partialText.value = partial
                 _engineStatus.value = "Hearing speech…"
 
@@ -594,19 +603,23 @@ class SpeechEngine(
         override fun onEvent(eventType: Int, params: Bundle?) {}
 
         override fun onSegmentResults(segmentResults: Bundle) {
-            if (generation != currentActiveGeneration) return
-            handleResultsBundle(segmentResults, isSegment = true)
+            if (generation != currentActiveGeneration || !isListeningEnabled) return
+            handleResultsBundle(segmentResults, isSegment = true, hasRealSpeech = hasRealSpeechInSession)
         }
 
         override fun onEndOfSegmentedSession() {
-            if (generation != currentActiveGeneration) return
+            if (generation != currentActiveGeneration || !isListeningEnabled) return
             if (isListeningEnabled && !isPausedForPlayback && !isOneShot) {
                 startListeningSession()
             }
         }
     }
 
-    private fun handleResultsBundle(results: Bundle?, isSegment: Boolean) {
+    private fun handleResultsBundle(results: Bundle?, isSegment: Boolean, hasRealSpeech: Boolean) {
+        if (!isListeningEnabled) {
+            Log.d(tag, "Ignoring results bundle because listening is stopped")
+            return
+        }
         consecutiveTransientFailures = 0
         _lastError.value = null
 
@@ -617,6 +630,10 @@ class SpeechEngine(
         val confidence = confidences?.firstOrNull()
 
         if (recognizedText.isNotBlank()) {
+            if (!hasRealSpeech) {
+                Log.d(tag, "Dropped phantom utterance '$recognizedText' because no speech was detected in session")
+                return
+            }
             if (SpeechEngineUtils.shouldDropUtterance(recognizedText, confidence)) {
                 Log.d(tag, "Dropped utterance: '$recognizedText' (confidence=$confidence)")
                 val prevStatus = _engineStatus.value

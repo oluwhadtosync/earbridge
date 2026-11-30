@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Overhead Headphone / Translation Bridge Arch -->
+    <path
+        android:strokeColor="#4EE4D8"
+        android:strokeWidth="3.5"
+        android:strokeLineCap="round"
+        android:pathData="M32,53 A22,22 0 0,1 76,53" />
+
+    <!-- Left and Right Audio Capsules / Earbuds -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:strokeColor="#38E1D3"
+        android:strokeWidth="1.5"
+        android:pathData="M29,48 h6 a3,3 0 0,1 3,3 v8 a3,3 0 0,1 -3,3 h-6 a3,3 0 0,1 -3,-3 v-8 a3,3 0 0,1 3,-3 z" />
+
+    <path
+        android:fillColor="#FFFFFF"
+        android:strokeColor="#38E1D3"
+        android:strokeWidth="1.5"
+        android:pathData="M73,48 h6 a3,3 0 0,1 3,3 v8 a3,3 0 0,1 -3,3 h-6 a3,3 0 0,1 -3,-3 v-8 a3,3 0 0,1 3,-3 z" />
+
+    <!-- Horizontal Bridge Deck -->
+    <path
+        android:strokeColor="#38E1D3"
+        android:strokeWidth="2.5"
+        android:strokeLineCap="round"
+        android:pathData="M35,55 L73,55" />
+
+    <!-- 5 Central Soundwave / Audio Equalizer Bridge Bars -->
+    <!-- Bar 1 (Leftmost Cyan) -->
+    <path
+        android:strokeColor="#38E1D3"
+        android:strokeWidth="3"
+        android:strokeLineCap="round"
+        android:pathData="M40,48 L40,62" />
+
+    <!-- Bar 2 (Mid-Left Bright Cyan) -->
+    <path
+        android:strokeColor="#4EE4D8"
+        android:strokeWidth="3"
+        android:strokeLineCap="round"
+        android:pathData="M47,43 L47,67" />
+
+    <!-- Bar 3 (Center Core White) -->
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.5"
+        android:strokeLineCap="round"
+        android:pathData="M54,37 L54,73" />
+
+    <!-- Bar 4 (Mid-Right Bright Cyan) -->
+    <path
+        android:strokeColor="#4EE4D8"
+        android:strokeWidth="3"
+        android:strokeLineCap="round"
+        android:pathData="M61,43 L61,67" />
+
+    <!-- Bar 5 (Rightmost Cyan) -->
+    <path
+        android:strokeColor="#38E1D3"
+        android:strokeWidth="3"
+        android:strokeLineCap="round"
+        android:pathData="M68,48 L68,62" />
+
+    <!-- Outward Radiating Soundwaves (Speech Transmission) -->
+    <path
+        android:strokeColor="#38E1D3"
+        android:strokeWidth="2"
+        android:strokeLineCap="round"
+        android:pathData="M23,47 A9,9 0 0,0 23,61" />
+
+    <path
+        android:strokeColor="#24A197"
+        android:strokeWidth="1.8"
+        android:strokeLineCap="round"
+        android:pathData="M18,44 A14,14 0 0,0 18,64" />
+
+    <path
+        android:strokeColor="#38E1D3"
+        android:strokeWidth="2"
+        android:strokeLineCap="round"
+        android:pathData="M85,47 A9,9 0 0,1 85,61" />
+
+    <path
+        android:strokeColor="#24A197"
+        android:strokeWidth="1.8"
+        android:strokeLineCap="round"
+        android:pathData="M90,44 A14,14 0 0,1 90,64" />
+</vector>

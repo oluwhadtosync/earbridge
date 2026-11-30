@@ -115,6 +115,7 @@ object SpeechEngineUtils {
     fun shouldDropUtterance(text: String, confidence: Float?): Boolean {
         val trimmed = text.trim()
         if (trimmed.length < 2) return true
+        if (!trimmed.any { it.isLetterOrDigit() }) return true
 
         val lower = trimmed.lowercase()
         if (lower == "hey google" || lower == "ok google" ||
