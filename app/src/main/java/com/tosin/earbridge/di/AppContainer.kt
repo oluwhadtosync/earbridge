@@ -51,6 +51,8 @@ class AppContainer(private val context: Context) {
 
     val audioRouteMonitor by lazy { AudioRouteMonitor(context) }
 
+    val conversationMicSource by lazy { com.tosin.earbridge.audio.CleanMicSource(context) }
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pauseOnEarbudsSetting = false
 
@@ -72,12 +74,14 @@ class AppContainer(private val context: Context) {
                 if (shouldPause) {
                     speechEngine.pauseForPlayback()
                 }
+                conversationMicSource.setMuted(true)
             }
         }
 
         voiceOut.onSpeechDone = {
             mainHandler.post {
                 speechEngine.resumeAfterPlayback()
+                conversationMicSource.setMuted(false)
             }
         }
     }

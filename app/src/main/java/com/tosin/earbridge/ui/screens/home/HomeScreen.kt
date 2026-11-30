@@ -51,6 +51,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
@@ -114,6 +115,9 @@ fun HomeScreen(
     val replyState by viewModel.replyState.collectAsState()
     val isPrivateMode by viewModel.isPrivateMode.collectAsState()
     val privacyGuardEnabled by viewModel.privacyGuardEnabled.collectAsState()
+    val isConversationMode by viewModel.isConversationMode.collectAsState()
+    val isTranslatingClip by viewModel.isTranslatingClip.collectAsState()
+    val conversationStatusNotice by viewModel.conversationStatusNotice.collectAsState()
     val currentSessionLines = viewModel.currentSessionLines
 
     // State from AppContainer services
@@ -244,8 +248,13 @@ fun HomeScreen(
                             if (replyState is ReplyState.Listening) {
                                 val partial = (replyState as ReplyState.Listening).partialText
                                 Spacer(modifier = Modifier.height(6.dp))
+                                val statusText = when {
+                                    partial.isNotBlank() -> "\"$partial\""
+                                    isListening -> "Listening for your reply…"
+                                    else -> "Preparing microphone…"
+                                }
                                 Text(
-                                    text = if (partial.isNotBlank()) "\"$partial\"" else "Listening for your reply…",
+                                    text = statusText,
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
                                 )
@@ -298,19 +307,19 @@ fun HomeScreen(
                         }
                     },
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = if (isListening) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                        containerColor = if (isListening || isConversationMode) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
                     ),
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(56.dp)
                 ) {
                     Icon(
-                        imageVector = if (isListening) Icons.Default.Stop else Icons.Default.Mic,
+                        imageVector = if (isListening || isConversationMode) Icons.Default.Stop else Icons.Default.Mic,
                         contentDescription = null
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = if (isListening) "Stop" else "Start",
+                        text = if (isListening || isConversationMode) "Stop" else "Start",
                         maxLines = 1,
                         softWrap = false,
                         overflow = TextOverflow.Ellipsis,
@@ -342,7 +351,7 @@ fun HomeScreen(
                         )
                     }
 
-                    // "Reply aloud" OutlinedButton (weight 1f)
+                    // "Reply aloud" OutlinedButton (weight 1f, disabled when Conversation Mode is active)
                     OutlinedButton(
                         onClick = {
                             val hasAudioPerm = ContextCompat.checkSelfPermission(
@@ -355,6 +364,7 @@ fun HomeScreen(
                                 permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                             }
                         },
+                        enabled = !isConversationMode,
                         contentPadding = PaddingValues(horizontal = 12.dp),
                         modifier = Modifier
                             .weight(1f)
@@ -367,7 +377,7 @@ fun HomeScreen(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "Reply aloud",
+                            text = if (isConversationMode) "Auto-detect active" else "Reply aloud",
                             maxLines = 1,
                             softWrap = false,
                             overflow = TextOverflow.Ellipsis,
@@ -504,6 +514,52 @@ fun HomeScreen(
                 )
             }
 
+            // Conversation mode (auto-detect who's speaking) switch (default OFF)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "Conversation mode (auto-detect)",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Medium
+                    )
+                    if (isConversationMode) {
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Surface(
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.15f),
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Text(
+                                text = "Auto",
+                                color = MaterialTheme.colorScheme.primary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
+                Switch(
+                    checked = isConversationMode,
+                    onCheckedChange = {
+                        val hasAudioPerm = ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.RECORD_AUDIO
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (hasAudioPerm) {
+                            viewModel.toggleConversationMode(hasPermission = true)
+                        } else {
+                            permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    }
+                )
+            }
+
             if (isPrivateMode && onDeviceStatus != "AVAILABLE") {
                 Surface(
                     color = MaterialTheme.colorScheme.tertiaryContainer,
@@ -523,8 +579,12 @@ fun HomeScreen(
 
             // Speech Engine Live Status Row with pulsing dot
             SpeechEngineStatusRow(
-                status = engineStatus,
-                isListening = isListening
+                status = if (isConversationMode) {
+                    conversationStatusNotice ?: if (isTranslatingClip) "Translating speech…" else "Conversation mode listening (auto-detect)"
+                } else {
+                    engineStatus
+                },
+                isListening = isListening || isConversationMode
             )
 
             // Permission Denied Banner
@@ -625,7 +685,7 @@ fun HomeScreen(
             }
 
             // Transcript LazyColumn
-            if (currentSessionLines.isEmpty()) {
+            if (currentSessionLines.isEmpty() && !isTranslatingClip) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -667,6 +727,32 @@ fun HomeScreen(
                 ) {
                     items(currentSessionLines, key = { it.id }) { line ->
                         TranscriptBubble(line = line)
+                    }
+                    if (isTranslatingClip) {
+                        item {
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier.padding(vertical = 4.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Text(
+                                        text = "Translating…",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
                     }
                     item {
                         Spacer(modifier = Modifier.height(8.dp))

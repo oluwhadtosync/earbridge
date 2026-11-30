@@ -3,9 +3,15 @@ package com.tosin.earbridge
 import com.tosin.earbridge.data.model.MessageDirection
 import com.tosin.earbridge.data.model.TranslationLine
 import com.tosin.earbridge.data.model.Utterance
+import com.tosin.earbridge.audio.EndReason
 import com.tosin.earbridge.ui.screens.home.ReplyState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.launch
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -22,6 +28,7 @@ class ReplyStateMachineTest {
         var activeDirection: MessageDirection = MessageDirection.LISTEN
         var isOneShot: Boolean = false
         var timeoutMs: Long? = null
+        val sessionEnded = MutableSharedFlow<EndReason>(extraBufferCapacity = 5)
 
         fun startListening(lang: String, direction: MessageDirection, oneShot: Boolean = false, timeout: Long? = null) {
             isListening = true
@@ -31,8 +38,9 @@ class ReplyStateMachineTest {
             timeoutMs = timeout
         }
 
-        fun stopListening() {
+        fun stopListening(reason: EndReason = EndReason.USER_STOP) {
             isListening = false
+            sessionEnded.tryEmit(reason)
         }
     }
 
@@ -64,6 +72,7 @@ class ReplyStateMachineTest {
     ) {
         var replyState: ReplyState = ReplyState.Idle
         var wasListeningBeforeReply: Boolean = false
+        var snackbarNotice: String? = null
         val lines = mutableListOf<TranslationLine>()
 
         init {
@@ -77,6 +86,18 @@ class ReplyStateMachineTest {
                     replyState = ReplyState.Idle
                     if (wasListeningBeforeReply) {
                         speechEngine.startListening(srcLang, MessageDirection.LISTEN)
+                    }
+                }
+            }
+
+            CoroutineScope(Dispatchers.Unconfined).launch {
+                speechEngine.sessionEnded.collect { reason ->
+                    if (replyState is ReplyState.Listening && (reason == EndReason.TIMEOUT || reason == EndReason.ERROR)) {
+                        replyState = ReplyState.Idle
+                        snackbarNotice = "Didn't catch that — tap Reply aloud and try again"
+                        if (wasListeningBeforeReply) {
+                            speechEngine.startListening(srcLang, MessageDirection.LISTEN)
+                        }
                     }
                 }
             }
@@ -278,5 +299,102 @@ class ReplyStateMachineTest {
         assertEquals("No Yoruba voice on this phone — showing text", harness.lines.last().voiceNotice)
         assertFalse(fakeVoice.isSpeaking)
         assertFalse(harness.lines.last().isSpokenAloud)
+    }
+
+    @Test
+    fun testReplyFlow_timeout_resetsToIdleAndShowsSnackbar() {
+        val fakeSpeech = FakeSpeechEngine()
+        val fakeVoice = FakeVoiceOut()
+        val harness = ReplyStateMachineHarness(fakeSpeech, fakeVoice, srcLang = "fr", tgtLang = "en")
+
+        fakeSpeech.startListening("fr", MessageDirection.LISTEN)
+        harness.onReplyClicked()
+        assertTrue(harness.replyState is ReplyState.Listening)
+
+        // Timeout occurs
+        fakeSpeech.stopListening(EndReason.TIMEOUT)
+        assertEquals(ReplyState.Idle, harness.replyState)
+        assertEquals("Didn't catch that — tap Reply aloud and try again", harness.snackbarNotice)
+        assertTrue(fakeSpeech.isListening)
+        assertEquals("fr", fakeSpeech.activeLang)
+    }
+
+    @Test
+    fun testReplyFlow_error_resetsToIdleAndShowsSnackbar() {
+        val fakeSpeech = FakeSpeechEngine()
+        val fakeVoice = FakeVoiceOut()
+        val harness = ReplyStateMachineHarness(fakeSpeech, fakeVoice, srcLang = "fr", tgtLang = "en")
+
+        fakeSpeech.startListening("fr", MessageDirection.LISTEN)
+        harness.onReplyClicked()
+        assertTrue(harness.replyState is ReplyState.Listening)
+
+        // Error occurs
+        fakeSpeech.stopListening(EndReason.ERROR)
+        assertEquals(ReplyState.Idle, harness.replyState)
+        assertEquals("Didn't catch that — tap Reply aloud and try again", harness.snackbarNotice)
+        assertTrue(fakeSpeech.isListening)
+        assertEquals("fr", fakeSpeech.activeLang)
+    }
+
+    @Test
+    fun testOneShotStateMachine_timerExtendsOnPartial_upToHardMax() {
+        val now = 100000L
+        val initialTimeout = 6000L
+        val hardMax = now + 15000L
+        var deadline = kotlin.math.min(now + initialTimeout, hardMax)
+
+        assertEquals(106000L, deadline)
+
+        // Receive partial result -> extends by 2000 ms
+        val partialTime1 = now + 3000L
+        deadline = kotlin.math.min(deadline + 2000L, hardMax)
+        assertEquals(108000L, deadline)
+
+        // Multiple partials extend up to 15 s hard max
+        for (i in 0 until 10) {
+            deadline = kotlin.math.min(deadline + 2000L, hardMax)
+        }
+        assertEquals(115000L, deadline) // Capped at hardMax
+    }
+
+    @Test
+    fun testOneShotStateMachine_errorNoMatch_restartsListeningBeforeDeadline() {
+        val now = 100000L
+        val deadline = now + 6000L
+        var restartCount = 0
+        var isListening = true
+        var endReason: EndReason? = null
+
+        fun onError(error: Int, currentTime: Long) {
+            val isNoMatchOrTimeout = (error == 7 /* ERROR_NO_MATCH */ || error == 6 /* ERROR_SPEECH_TIMEOUT */)
+            if (isNoMatchOrTimeout) {
+                if (currentTime < deadline) {
+                    restartCount++
+                    isListening = true
+                } else {
+                    isListening = false
+                    endReason = EndReason.TIMEOUT
+                }
+            }
+        }
+
+        // 1. Error at 2 s -> within deadline, restarts
+        onError(7, now + 2000L)
+        assertEquals(1, restartCount)
+        assertTrue(isListening)
+        assertNull(endReason)
+
+        // 2. Error at 4 s -> within deadline, restarts again
+        onError(6, now + 4000L)
+        assertEquals(2, restartCount)
+        assertTrue(isListening)
+        assertNull(endReason)
+
+        // 3. Error at 6.5 s -> past deadline, terminates with TIMEOUT
+        onError(7, now + 6500L)
+        assertEquals(2, restartCount)
+        assertFalse(isListening)
+        assertEquals(EndReason.TIMEOUT, endReason)
     }
 }

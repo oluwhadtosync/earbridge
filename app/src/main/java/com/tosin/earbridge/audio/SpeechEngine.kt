@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.speech.RecognitionListener
 import android.speech.RecognitionSupport
 import android.speech.RecognitionSupportCallback
@@ -27,7 +28,15 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.max
 import kotlin.math.min
+
+enum class EndReason {
+    RESULT,
+    TIMEOUT,
+    ERROR,
+    USER_STOP
+}
 
 class SpeechEngine(
     private val context: Context,
@@ -47,7 +56,6 @@ class SpeechEngine(
     private var isUsingOnDeviceRecognizer = false
     private var hasRetriedWithCloudForFatal = false
     private var downloadTriggeredLanguages = mutableSetOf<String>()
-    private var useSegmentedSession = false
 
     @Volatile
     private var isListeningEnabled = false
@@ -58,6 +66,10 @@ class SpeechEngine(
     @Volatile
     private var isOneShot = false
 
+    private var oneShotDurationMs: Long = 6000L
+    private var oneShotDeadlineMs: Long = 0L
+    private var oneShotHardMaxDeadlineMs: Long = 0L
+
     private val generationCounter = AtomicLong(0)
     private var currentActiveGeneration = 0L
 
@@ -66,8 +78,12 @@ class SpeechEngine(
     private var oneShotTimeoutJob: Job? = null
 
     private var cachedBiasingStrings: List<String> = emptyList()
-    private var isEnhancedMicEnabled = false
+    private var isEnhancedMicEnabled = true
+    private var useSegmentedSession = true
+    private var isEnhancedMicSupported = true
     private var enhancedMicRejectedByRecognizer = false
+    private var pipeSessionStartTimeMs = 0L
+    private var hasShownUnsupportedMicSnackbar = false
     private var cleanMicSource: CleanMicSource? = null
 
     private val _partialText = MutableStateFlow("")
@@ -79,8 +95,24 @@ class SpeechEngine(
     private val _finalUtterance = MutableSharedFlow<Utterance>(extraBufferCapacity = 10)
     val finalUtterance: SharedFlow<Utterance> = _finalUtterance.asSharedFlow()
 
-    private val _snackbarNotice = MutableSharedFlow<String>(extraBufferCapacity = 1)
+    private val _snackbarNotice = MutableSharedFlow<String>(extraBufferCapacity = 5)
     val snackbarNotice: SharedFlow<String> = _snackbarNotice.asSharedFlow()
+
+    private val _sessionEnded = MutableSharedFlow<EndReason>(extraBufferCapacity = 10)
+    val sessionEnded: SharedFlow<EndReason> = _sessionEnded.asSharedFlow()
+
+    fun emitSnackbarNotice(message: String) {
+        _snackbarNotice.tryEmit(message)
+    }
+
+    fun resetCapabilityFlags() {
+        enhancedMicRejectedByRecognizer = false
+        isEnhancedMicSupported = true
+        hasShownUnsupportedMicSnackbar = false
+        if (isListeningEnabled && !isPausedForPlayback) {
+            recreateRecognizerAndStart()
+        }
+    }
 
     private val _engineStatus = MutableStateFlow("Idle")
     val engineStatus: StateFlow<String> = _engineStatus.asStateFlow()
@@ -95,6 +127,7 @@ class SpeechEngine(
                     cachedBiasingStrings = settings.biasingStrings
                     isEnhancedMicEnabled = settings.enhancedMic
                     useSegmentedSession = settings.continuousRecognition
+                    isEnhancedMicSupported = settings.enhancedMicSupported
                 }
             }
         }
@@ -129,15 +162,9 @@ class SpeechEngine(
             }
 
             oneShotTimeoutJob?.cancel()
-            if (isOneShot && timeoutMs != null && timeoutMs > 0) {
-                oneShotTimeoutJob = scope.launch(Dispatchers.Main.immediate) {
-                    delay(timeoutMs)
-                    if (this@SpeechEngine.isOneShot && isListeningEnabled) {
-                        Log.i(tag, "One-shot listening timeout reached (${timeoutMs}ms)")
-                        stopListening()
-                    }
-                }
-            }
+            oneShotDurationMs = timeoutMs ?: 6000L
+            oneShotDeadlineMs = 0L
+            oneShotHardMaxDeadlineMs = 0L
 
             if (wasListening && oldLang != languageCode) {
                 switchLanguageWhileListening(languageCode)
@@ -165,15 +192,20 @@ class SpeechEngine(
         }
     }
 
-    fun stopListening() {
-        if (!isListeningEnabled && speechRecognizer == null) {
-            return
-        }
+    fun stopListening(reason: EndReason = EndReason.USER_STOP) {
+        val wasActive = isListeningEnabled || speechRecognizer != null
         scope.launch(Dispatchers.Main.immediate) {
-            if (!isListeningEnabled && speechRecognizer == null) return@launch
+            if (!isListeningEnabled && speechRecognizer == null) {
+                if (wasActive) {
+                    _sessionEnded.tryEmit(reason)
+                }
+                return@launch
+            }
             isListeningEnabled = false
             isPausedForPlayback = false
             isOneShot = false
+            oneShotDeadlineMs = 0L
+            oneShotHardMaxDeadlineMs = 0L
             _isListening.value = false
             _partialText.value = ""
             _engineStatus.value = "Stopped"
@@ -198,6 +230,24 @@ class SpeechEngine(
             } catch (e: Exception) {
                 Log.w(tag, "Failed to stop EarBridgeListeningService: ${e.message}")
             }
+
+            _sessionEnded.tryEmit(reason)
+        }
+    }
+
+    private fun startOneShotTimerWatcher() {
+        oneShotTimeoutJob?.cancel()
+        oneShotTimeoutJob = scope.launch(Dispatchers.Main.immediate) {
+            while (isOneShot && isListeningEnabled) {
+                val now = SystemClock.elapsedRealtime()
+                val remaining = oneShotDeadlineMs - now
+                if (remaining <= 0) {
+                    Log.i(tag, "One-shot listening timeout reached")
+                    stopListening(EndReason.TIMEOUT)
+                    break
+                }
+                delay(min(remaining, 200L))
+            }
         }
     }
 
@@ -211,10 +261,15 @@ class SpeechEngine(
         scope.launch(Dispatchers.Main.immediate) {
             _engineStatus.value = "Paused (speaking)"
             restartJob?.cancel()
-            try {
-                speechRecognizer?.cancel()
-            } catch (e: Exception) {
-                Log.w(tag, "Error pausing for playback: ${e.message}")
+            if (cleanMicSource != null) {
+                // When using the pipe, don't cancel recognizer: mute CleanMicSource to write zeroed PCM frames
+                cleanMicSource?.setMuted(true)
+            } else {
+                try {
+                    speechRecognizer?.cancel()
+                } catch (e: Exception) {
+                    Log.w(tag, "Error pausing for playback: ${e.message}")
+                }
             }
         }
     }
@@ -225,7 +280,12 @@ class SpeechEngine(
         scope.launch(Dispatchers.Main.immediate) {
             if (isListeningEnabled && !isPausedForPlayback) {
                 _engineStatus.value = "Resuming..."
-                startListeningSession()
+                if (cleanMicSource != null) {
+                    cleanMicSource?.setMuted(false)
+                    _engineStatus.value = "Ready for speech"
+                } else {
+                    startListeningSession()
+                }
             }
         }
     }
@@ -398,28 +458,32 @@ class SpeechEngine(
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             }
 
-            // On API 33+, try segmented session to reduce restart beeps
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && useSegmentedSession && !isOneShot) {
-                putExtra("android.speech.extra.SEGMENTED_SESSION", true)
-            }
-
             // On API 33+, pass biasing strings from user preferences
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && cachedBiasingStrings.isNotEmpty()) {
                 putStringArrayListExtra("android.speech.extra.BIASING_STRINGS", ArrayList(cachedBiasingStrings))
             }
 
             // Cleaner audio input pipe on API 33+
-            if (isEnhancedMicEnabled && !enhancedMicRejectedByRecognizer && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                isEnhancedMicEnabled &&
+                isEnhancedMicSupported &&
+                !enhancedMicRejectedByRecognizer &&
+                !isOneShot
+            ) {
                 try {
                     val mic = CleanMicSource(context)
                     val pfd = mic.start()
                     if (pfd != null) {
                         cleanMicSource = mic
+                        pipeSessionStartTimeMs = SystemClock.elapsedRealtime()
                         putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, pfd)
+                        if (useSegmentedSession) {
+                            putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, RecognizerIntent.EXTRA_AUDIO_SOURCE)
+                        }
                         putExtra("android.speech.extra.AUDIO_SOURCE_CHANNEL_COUNT", 1)
                         putExtra("android.speech.extra.AUDIO_SOURCE_ENCODING", android.media.AudioFormat.ENCODING_PCM_16BIT)
                         putExtra("android.speech.extra.AUDIO_SOURCE_SAMPLING_RATE", 16000)
-                        Log.i(tag, "CleanMicSource audio pipe attached to recognizer intent")
+                        Log.i(tag, "CleanMicSource audio pipe attached with segmentedSession=$useSegmentedSession")
                     }
                 } catch (e: Exception) {
                     Log.w(tag, "CleanMicSource attachment error: ${e.message}")
@@ -442,6 +506,19 @@ class SpeechEngine(
             if (generation != currentActiveGeneration) return
             consecutiveTransientFailures = 0
             _engineStatus.value = "Ready for speech"
+
+            if (isOneShot && isListeningEnabled) {
+                val now = SystemClock.elapsedRealtime()
+                if (oneShotHardMaxDeadlineMs == 0L) {
+                    oneShotHardMaxDeadlineMs = now + 15000L
+                    oneShotDeadlineMs = min(now + oneShotDurationMs, oneShotHardMaxDeadlineMs)
+                } else {
+                    if (oneShotDeadlineMs < now) {
+                        oneShotDeadlineMs = min(now + 2000L, oneShotHardMaxDeadlineMs)
+                    }
+                }
+                startOneShotTimerWatcher()
+            }
         }
 
         override fun onBeginningOfSpeech() {
@@ -463,7 +540,30 @@ class SpeechEngine(
         override fun onError(error: Int) {
             if (generation != currentActiveGeneration) return
             val bcp47 = SpeechEngineUtils.toBcp47(currentLanguageCode)
-            Log.w(tag, "Speech recognition error: $error on generation $generation")
+            Log.w(tag, "Speech recognition error: $error on generation $generation (oneShot=$isOneShot)")
+
+            if (isOneShot && isListeningEnabled && !isPausedForPlayback &&
+                (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
+            ) {
+                val now = SystemClock.elapsedRealtime()
+                if (oneShotDeadlineMs == 0L || now < oneShotDeadlineMs) {
+                    Log.i(tag, "One-shot got error $error; restarting recognizer until timer expires")
+                    _engineStatus.value = "Listening for your reply…"
+                    restartJob?.cancel()
+                    restartJob = scope.launch(Dispatchers.Main.immediate) {
+                        delay(150)
+                        if (isListeningEnabled && isOneShot && !isPausedForPlayback) {
+                            startListeningSession()
+                        }
+                    }
+                    return
+                } else {
+                    Log.i(tag, "One-shot got error $error and timer expired")
+                    stopListening(EndReason.TIMEOUT)
+                    return
+                }
+            }
+
             handleFailure(error, bcp47)
         }
 
@@ -479,6 +579,15 @@ class SpeechEngine(
             if (partial.isNotBlank()) {
                 _partialText.value = partial
                 _engineStatus.value = "Hearing speech…"
+
+                if (isOneShot && isListeningEnabled) {
+                    val now = SystemClock.elapsedRealtime()
+                    if (oneShotHardMaxDeadlineMs == 0L) {
+                        oneShotHardMaxDeadlineMs = now + 15000L
+                    }
+                    val targetDeadline = max(oneShotDeadlineMs, now) + 2000L
+                    oneShotDeadlineMs = min(targetDeadline, oneShotHardMaxDeadlineMs)
+                }
             }
         }
 
@@ -530,7 +639,7 @@ class SpeechEngine(
                 )
 
                 if (isOneShot) {
-                    stopListening()
+                    stopListening(EndReason.RESULT)
                     return
                 }
             }
@@ -547,33 +656,21 @@ class SpeechEngine(
     }
 
     private fun handleFailure(errorCode: Int, languageTag: String) {
-        // If cleanMicSource rejected or failed, turn off flag, show notice, and recreate recognizer
-        if (cleanMicSource != null || (isEnhancedMicEnabled && !enhancedMicRejectedByRecognizer)) {
-            Log.w(tag, "CleanMicSource error/rejection ($errorCode). Falling back to normal mic.")
+        val elapsedSincePipeStart = SystemClock.elapsedRealtime() - pipeSessionStartTimeMs
+        if (cleanMicSource != null && elapsedSincePipeStart < 2000L) {
+            Log.w(tag, "CleanMicSource rejected/errored within 2s ($errorCode). Setting enhancedMicSupported=false.")
             enhancedMicRejectedByRecognizer = true
-            isEnhancedMicEnabled = false
+            isEnhancedMicSupported = false
             cleanMicSource?.stop()
             cleanMicSource = null
             if (userPreferencesRepository != null) {
                 scope.launch {
-                    userPreferencesRepository.updateEnhancedMic(false)
+                    userPreferencesRepository.updateEnhancedMicSupported(false)
                 }
             }
-            _snackbarNotice.tryEmit("Noise-reduction mic not supported on this phone — using normal mic")
-            if (isListeningEnabled && !isPausedForPlayback) {
-                recreateRecognizerAndStart()
-                return
-            }
-        }
-
-        // If segmented session caused an error on this device, turn off flag and recreate recognizer
-        if (useSegmentedSession) {
-            Log.w(tag, "Continuous recognition (segmented session) failed ($errorCode). Disabling and recreating recognizer.")
-            useSegmentedSession = false
-            if (userPreferencesRepository != null) {
-                scope.launch {
-                    userPreferencesRepository.updateContinuousRecognition(false)
-                }
+            if (!hasShownUnsupportedMicSnackbar) {
+                hasShownUnsupportedMicSnackbar = true
+                _snackbarNotice.tryEmit("Noise-reduction mic not supported on this phone — using normal mic")
             }
             if (isListeningEnabled && !isPausedForPlayback) {
                 recreateRecognizerAndStart()
@@ -610,7 +707,7 @@ class SpeechEngine(
                     )
                     _lastError.value = finalError
                     _engineStatus.value = "Error: Connection issue"
-                    stopListening()
+                    stopListening(EndReason.ERROR)
                     return
                 }
 
@@ -641,7 +738,7 @@ class SpeechEngine(
 
                 _lastError.value = speechError
                 _engineStatus.value = "Error ($errorCode)"
-                stopListening()
+                stopListening(EndReason.ERROR)
             }
         }
     }

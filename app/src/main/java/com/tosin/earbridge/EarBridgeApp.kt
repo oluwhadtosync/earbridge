@@ -38,7 +38,7 @@ class EarBridgeApp : Application() {
         // 3. Initialize dependency container
         container = AppContainer(this)
 
-        // 4. Background early setup: Anonymous Auth, Remote Config fetch, and AICore status check
+        // 4. Background early setup: Anonymous Auth, Remote Config fetch, and AICore status check in parallel
         val scope = CoroutineScope(Dispatchers.IO)
         scope.launch {
             try {
@@ -46,17 +46,28 @@ class EarBridgeApp : Application() {
             } catch (e: Exception) {
                 Log.w(tag, "Anonymous auth warmup notice: ${e.message}")
             }
+        }
 
+        scope.launch {
             try {
                 container.remoteConfigManager.fetchAndActivate()
             } catch (e: Exception) {
                 Log.w(tag, "Remote config warmup notice: ${e.message}")
             }
+        }
 
+        scope.launch {
             try {
-                container.onDeviceManager.checkStatus()
+                val status = kotlinx.coroutines.withTimeoutOrNull(4000L) {
+                    container.onDeviceManager.checkStatus()
+                }
+                if (status == null) {
+                    Log.i(tag, "OnDevice checkStatus timed out after 4000ms → UNAVAILABLE")
+                    container.onDeviceManager.setStatusDirectly("UNAVAILABLE")
+                }
             } catch (e: Exception) {
                 Log.w(tag, "OnDevice checkStatus notice: ${e.message}")
+                container.onDeviceManager.setStatusDirectly("UNAVAILABLE")
             }
         }
     }

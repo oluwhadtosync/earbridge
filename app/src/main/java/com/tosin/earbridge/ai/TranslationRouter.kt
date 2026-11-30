@@ -14,9 +14,13 @@ import com.google.firebase.ai.OnDeviceConfig
 import com.google.firebase.ai.OnDeviceModelOption
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.GenerativeBackend
+import com.google.firebase.ai.type.Schema
 import com.google.firebase.ai.type.ThinkingLevel
+import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
+import com.tosin.earbridge.audio.ConversationAudioUtils
+import com.tosin.earbridge.audio.ConversationResult
 import com.tosin.earbridge.data.model.HybridSource
 import com.tosin.earbridge.data.model.TranslationSession
 import com.tosin.earbridge.data.remote.RemoteConfigManager
@@ -166,15 +170,15 @@ class TranslationRouter(
                 return RoutingDecision(SelectedModelType.CLOUD_FIRST, "cloud: Gemini Nano not supported on this phone")
             }
 
+            if (onDeviceStatus != "AVAILABLE") {
+                return RoutingDecision(SelectedModelType.CLOUD_FIRST, "cloud: Nano not ready")
+            }
+
             val isPairSupported = validatedLangs.any { it.equals(srcClean, ignoreCase = true) } &&
                     validatedLangs.any { it.equals(tgtClean, ignoreCase = true) }
 
             return if (isPairSupported) {
-                if (onDeviceStatus == "AVAILABLE") {
-                    RoutingDecision(SelectedModelType.DEVICE_FIRST, "On-device · Nano · private")
-                } else {
-                    RoutingDecision(SelectedModelType.DEVICE_FIRST, "Trying on-device…")
-                }
+                RoutingDecision(SelectedModelType.DEVICE_FIRST, "On-device · Nano · private")
             } else {
                 RoutingDecision(SelectedModelType.CLOUD_FIRST, "cloud: language not supported on-device")
             }
@@ -706,7 +710,97 @@ class TranslationRouter(
         }
     }
 
-    private fun updateTelemetry(source: HybridSource, latencyMs: Long) {
+    suspend fun processConversationAudio(
+        wavBytes: ByteArray,
+        src: com.tosin.earbridge.data.model.SupportedLanguage,
+        tgt: com.tosin.earbridge.data.model.SupportedLanguage
+    ): Pair<ConversationResult, Long> = withContext(Dispatchers.IO) {
+        val startTime = System.currentTimeMillis()
+        val cloudModel = remoteConfigManager.configValues.value.cloudModelName
+        val supportsThinking = cloudModel !in modelsWithoutThinking
+
+        val firebaseAi = Firebase.ai(
+            backend = GenerativeBackend.googleAI(),
+            useLimitedUseAppCheckTokens = true
+        )
+
+        val srcCode = src.code
+        val tgtCode = tgt.code
+
+        fun createConversationModel(withThinking: Boolean): GenerativeModel {
+            val genConfig = generationConfig {
+                temperature = 0.2f
+                responseMimeType = "application/json"
+                responseSchema = Schema.obj(
+                    mapOf(
+                        "detected" to Schema.enumeration(listOf("src", "tgt", "other", "noise", srcCode, tgtCode)),
+                        "transcript" to Schema.string(),
+                        "translation" to Schema.string()
+                    )
+                )
+                maxOutputTokens = 300
+                if (withThinking) {
+                    thinkingConfig = thinkingConfig {
+                        thinkingLevel = ThinkingLevel.MINIMAL
+                    }
+                }
+            }
+            return firebaseAi.generativeModel(
+                modelName = cloudModel,
+                generationConfig = genConfig
+            )
+        }
+
+        val promptText = "Two people are talking: one speaks ${src.name} (src: ${src.code}), the other speaks ${tgt.name} (tgt: ${tgt.code}). Identify which language this audio is in: set detected to 'src' if ${src.name}, 'tgt' if ${tgt.name}, or 'noise'/'other'. Transcribe it exactly, then translate it into the OTHER language. Natural spoken style; keep names and numbers. If it is silence, noise, or background audio, return detected='noise'."
+
+        var model = createConversationModel(supportsThinking)
+        val inputContent = content {
+            inlineData(wavBytes, "audio/wav")
+            text(promptText)
+        }
+
+        val responseText = try {
+            val resp = model.generateContent(inputContent)
+            resp.text ?: ""
+        } catch (e: Exception) {
+            val msg = e.message ?: ""
+            if (msg.contains("thinking", ignoreCase = true) && supportsThinking) {
+                Log.w(tag, "Conversation model rejected thinkingConfig, retrying without thinking")
+                modelsWithoutThinking.add(cloudModel)
+                model = createConversationModel(false)
+                model.generateContent(inputContent).text ?: ""
+            } else {
+                throw e
+            }
+        }
+
+        val parsed = ConversationAudioUtils.parseConversationResponse(responseText, srcCode, tgtCode)
+            ?: throw IllegalStateException("Malformed conversation response JSON: $responseText")
+
+        val latency = System.currentTimeMillis() - startTime
+        return@withContext Pair(parsed, latency)
+    }
+
+    suspend fun sanitizeTranscriptForPersistence(transcript: String, privacyGuardEnabled: Boolean): String {
+        if (!privacyGuardEnabled) return transcript
+        val onDeviceStatus = onDeviceManager.status.value
+        if (onDeviceStatus != "AVAILABLE") return transcript
+        return try {
+            val models = getModels()
+            val isSensitive = classifySensitivity(transcript, models.deviceFirst)
+            if (isSensitive) {
+                val payload = redactSpans(transcript, models.deviceFirst)
+                payload.redactedText
+            } else {
+                transcript
+            }
+        } catch (e: Exception) {
+            Log.w(tag, "Privacy guard check in conversation mode failed: ${e.message}")
+            transcript
+        }
+    }
+
+    fun updateTelemetry(source: HybridSource, latencyMs: Long) {
         val curr = _telemetry.value
         if (source == HybridSource.ON_DEVICE) {
             val newCount = curr.deviceLines + 1

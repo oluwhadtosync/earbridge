@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -32,6 +33,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -42,6 +44,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.tosin.earbridge.di.AppContainer
 import kotlinx.coroutines.launch
 
@@ -200,14 +203,14 @@ fun SettingsScreen(
 
                     Spacer(modifier = Modifier.height(12.dp))
 
-                    // Experimental: noise-reduction mic feature flag
+                    // Noise-reduction mic feature flag
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Experimental: noise-reduction mic", fontWeight = FontWeight.SemiBold)
+                            Text("Noise-reduction mic", fontWeight = FontWeight.SemiBold)
                             Text(
                                 "Hardware acoustic echo canceler, noise suppressor & energy VAD pipe (API 33+)",
                                 style = MaterialTheme.typography.labelSmall,
@@ -226,14 +229,14 @@ fun SettingsScreen(
 
                     Spacer(modifier = Modifier.height(12.dp))
 
-                    // Experimental: continuous recognition feature flag
+                    // Continuous recognition feature flag
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Experimental: continuous recognition", fontWeight = FontWeight.SemiBold)
+                            Text("Continuous recognition", fontWeight = FontWeight.SemiBold)
                             Text(
                                 "Segmented recognition session on supported engines (API 33+)",
                                 style = MaterialTheme.typography.labelSmall,
@@ -248,6 +251,33 @@ fun SettingsScreen(
                                 }
                             }
                         )
+                    }
+
+                    if (!settings.enhancedMicSupported) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Not supported on this phone",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error,
+                                fontWeight = FontWeight.Medium
+                            )
+                            TextButton(
+                                onClick = {
+                                    scope.launch {
+                                        container.userPreferencesRepository.clearEnhancedMicSupported()
+                                        container.speechEngine.resetCapabilityFlags()
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text("Re-test", fontSize = 12.sp)
+                            }
+                        }
                     }
                 }
             }

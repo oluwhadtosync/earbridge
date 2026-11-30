@@ -13,6 +13,7 @@ import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.util.Log
+import java.io.ByteArrayOutputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -33,6 +34,14 @@ class CleanMicSource(private val context: Context) {
     private var recordingThread: Thread? = null
 
     private val isRecording = AtomicBoolean(false)
+    private val isMuted = AtomicBoolean(false)
+
+    var onVadClipReady: ((ByteArray) -> Unit)? = null
+
+    fun setMuted(muted: Boolean) {
+        isMuted.set(muted)
+        Log.d(tag, "CleanMicSource setMuted: $muted")
+    }
 
     companion object {
         const val SAMPLE_RATE = 16000
@@ -41,10 +50,13 @@ class CleanMicSource(private val context: Context) {
         private const val FRAME_SIZE_SAMPLES = 320 // 20 ms at 16 kHz
         private const val VAD_RMS_THRESHOLD = 200.0
         private const val HANGOVER_FRAMES_COUNT = 15 // 15 * 20 ms = 300 ms hangover
+        private const val SILENCE_FRAMES_TO_END_UTTERANCE = 35 // 35 * 20 ms = 700 ms silence
+        private const val MAX_UTTERANCE_FRAMES = 750 // 750 * 20 ms = 15 s max
+        private const val MIN_UTTERANCE_BYTES = 12800 // 400 ms at 16 kHz 16-bit mono
     }
 
     @SuppressLint("MissingPermission")
-    fun start(): ParcelFileDescriptor? {
+    fun start(createPipe: Boolean = true): ParcelFileDescriptor? {
         val minBufferSize = AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_FORMAT)
         val bufferSize = minBufferSize.coerceAtLeast(3200)
 
@@ -110,12 +122,14 @@ class CleanMicSource(private val context: Context) {
                 }
             }
 
-            // Create pipe for streaming clean audio to recognizer
-            val pipe = ParcelFileDescriptor.createPipe()
-            readDescriptor = pipe[0]
-            writeDescriptor = pipe[1]
-
-            val outputStream = FileOutputStream(writeDescriptor!!.fileDescriptor)
+            val outputStream = if (createPipe) {
+                val pipe = ParcelFileDescriptor.createPipe()
+                readDescriptor = pipe[0]
+                writeDescriptor = pipe[1]
+                FileOutputStream(writeDescriptor!!.fileDescriptor)
+            } else {
+                null
+            }
 
             audioRecord?.startRecording()
             isRecording.set(true)
@@ -126,12 +140,18 @@ class CleanMicSource(private val context: Context) {
                 val silenceBytes = ByteArray(FRAME_SIZE_SAMPLES * 2)
                 var hangoverFrames = 0
 
+                // VAD utterance tracking
+                var isUtteranceRecording = false
+                val utteranceBuffer = ByteArrayOutputStream()
+                var silenceFramesInUtterance = 0
+                var totalFramesInUtterance = 0
+
                 try {
                     while (isRecording.get()) {
                         val samplesRead = audioRecord?.read(audioBuffer, 0, FRAME_SIZE_SAMPLES) ?: -1
                         if (samplesRead <= 0) break
 
-                        // Calculate RMS energy for simple VAD
+                        // Calculate RMS energy for VAD
                         var sumSquare = 0.0
                         for (i in 0 until samplesRead) {
                             sumSquare += audioBuffer[i].toDouble() * audioBuffer[i].toDouble()
@@ -145,15 +165,76 @@ class CleanMicSource(private val context: Context) {
                             hangoverFrames--
                         }
 
-                        if (isSpeech || hangoverFrames > 0) {
-                            byteBuffer.clear()
-                            for (i in 0 until samplesRead) {
-                                byteBuffer.putShort(audioBuffer[i])
+                        // Write to pipe if active
+                        if (outputStream != null) {
+                            if (isMuted.get()) {
+                                outputStream.write(silenceBytes, 0, samplesRead * 2)
+                            } else if (isSpeech || hangoverFrames > 0) {
+                                byteBuffer.clear()
+                                for (i in 0 until samplesRead) {
+                                    byteBuffer.putShort(audioBuffer[i])
+                                }
+                                outputStream.write(byteBuffer.array(), 0, samplesRead * 2)
+                            } else {
+                                outputStream.write(silenceBytes, 0, samplesRead * 2)
                             }
-                            outputStream.write(byteBuffer.array(), 0, samplesRead * 2)
-                        } else {
-                            // Energy below threshold and hangover elapsed: write silence frame
-                            outputStream.write(silenceBytes, 0, samplesRead * 2)
+                        }
+
+                        // VAD clip cutting for Conversation Mode
+                        if (onVadClipReady != null) {
+                            if (isMuted.get()) {
+                                isUtteranceRecording = false
+                                utteranceBuffer.reset()
+                                silenceFramesInUtterance = 0
+                                totalFramesInUtterance = 0
+                            } else {
+                                if (!isUtteranceRecording) {
+                                    if (isSpeech) {
+                                        isUtteranceRecording = true
+                                        utteranceBuffer.reset()
+                                        byteBuffer.clear()
+                                        for (i in 0 until samplesRead) {
+                                            byteBuffer.putShort(audioBuffer[i])
+                                        }
+                                        utteranceBuffer.write(byteBuffer.array(), 0, samplesRead * 2)
+                                        silenceFramesInUtterance = 0
+                                        totalFramesInUtterance = 1
+                                    }
+                                } else {
+                                    totalFramesInUtterance++
+                                    byteBuffer.clear()
+                                    for (i in 0 until samplesRead) {
+                                        byteBuffer.putShort(audioBuffer[i])
+                                    }
+                                    utteranceBuffer.write(byteBuffer.array(), 0, samplesRead * 2)
+
+                                    if (isSpeech) {
+                                        silenceFramesInUtterance = 0
+                                    } else {
+                                        silenceFramesInUtterance++
+                                    }
+
+                                    val silenceLimitReached = silenceFramesInUtterance >= SILENCE_FRAMES_TO_END_UTTERANCE
+                                    val maxDurationReached = totalFramesInUtterance >= MAX_UTTERANCE_FRAMES
+
+                                    if (silenceLimitReached || maxDurationReached) {
+                                        isUtteranceRecording = false
+                                        val pcmBytes = utteranceBuffer.toByteArray()
+                                        utteranceBuffer.reset()
+
+                                        if (pcmBytes.size >= MIN_UTTERANCE_BYTES) {
+                                            val wavBytes = ConversationAudioUtils.buildWavBytes(pcmBytes, sampleRate = SAMPLE_RATE)
+                                            Log.i(tag, "VAD completed utterance: ${pcmBytes.size} bytes PCM -> ${wavBytes.size} bytes WAV")
+                                            onVadClipReady?.invoke(wavBytes)
+                                        } else {
+                                            Log.d(tag, "VAD clip dropped: too short (${pcmBytes.size} bytes < 400ms)")
+                                        }
+
+                                        silenceFramesInUtterance = 0
+                                        totalFramesInUtterance = 0
+                                    }
+                                }
+                            }
                         }
                     }
                 } catch (e: IOException) {
@@ -161,7 +242,7 @@ class CleanMicSource(private val context: Context) {
                 } catch (e: Exception) {
                     Log.w(tag, "Recording stream exception: ${e.message}")
                 } finally {
-                    try { outputStream.close() } catch (_: Exception) {}
+                    try { outputStream?.close() } catch (_: Exception) {}
                     try { writeDescriptor?.close() } catch (_: Exception) {}
                 }
             }, "CleanMicSource-Thread")

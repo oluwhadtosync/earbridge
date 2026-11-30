@@ -55,6 +55,10 @@ class OnDeviceManager(
         }
     }
 
+    fun setStatusDirectly(status: String) {
+        _status.value = status
+    }
+
     // Reference model used for on-device extension queries and downloading
     private var extensionModel: GenerativeModel? = null
 

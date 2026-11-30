@@ -5,6 +5,8 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.tosin.earbridge.audio.ConversationAudioUtils
+import com.tosin.earbridge.audio.EndReason
 import com.tosin.earbridge.data.model.HybridSource
 import com.tosin.earbridge.data.model.LanguageCatalog
 import com.tosin.earbridge.data.model.MessageDirection
@@ -15,6 +17,9 @@ import com.tosin.earbridge.data.model.Utterance
 import com.tosin.earbridge.di.AppContainer
 import com.tosin.earbridge.di.SessionController
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -46,6 +51,19 @@ class HomeViewModel(
 
     private val _replyState = MutableStateFlow<ReplyState>(ReplyState.Idle)
     val replyState: StateFlow<ReplyState> = _replyState.asStateFlow()
+
+    private val _isConversationMode = MutableStateFlow(false)
+    val isConversationMode: StateFlow<Boolean> = _isConversationMode.asStateFlow()
+
+    private val _isTranslatingClip = MutableStateFlow(false)
+    val isTranslatingClip: StateFlow<Boolean> = _isTranslatingClip.asStateFlow()
+
+    private val _conversationStatusNotice = MutableStateFlow<String?>(null)
+    val conversationStatusNotice: StateFlow<String?> = _conversationStatusNotice.asStateFlow()
+
+    private var consecutiveCloudAudioFailures = 0
+    private var lastSpokenTranslation: String? = null
+    private val conversationChannel = Channel<ByteArray>(capacity = 3, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
     private val _isPrivateMode = MutableStateFlow(false)
     val isPrivateMode: StateFlow<Boolean> = _isPrivateMode.asStateFlow()
@@ -103,6 +121,20 @@ class HomeViewModel(
             }
         }
 
+        // Collect sessionEnded from SpeechEngine to reset reply state on timeout or error
+        viewModelScope.launch {
+            container.speechEngine.sessionEnded.collect { reason ->
+                if (_replyState.value is ReplyState.Listening && (reason == EndReason.TIMEOUT || reason == EndReason.ERROR)) {
+                    _replyState.value = ReplyState.Idle
+                    container.speechEngine.emitSnackbarNotice("Didn't catch that — tap Reply aloud and try again")
+                    if (wasListeningBeforeReply) {
+                        val srcLang = _srcLanguage.value.code
+                        container.speechEngine.startListening(srcLang, MessageDirection.LISTEN)
+                    }
+                }
+            }
+        }
+
         // Hook into VoiceOut reply playback completion
         container.voiceOut.onReplyPlaybackDone = {
             viewModelScope.launch {
@@ -118,6 +150,13 @@ class HomeViewModel(
                         container.speechEngine.startListening(srcLang, MessageDirection.LISTEN)
                     }
                 }
+            }
+        }
+
+        // Buffer queue worker for Conversation Mode (Channel capacity 3, DROP_OLDEST)
+        viewModelScope.launch {
+            for (wavBytes in conversationChannel) {
+                processConversationClip(wavBytes)
             }
         }
     }
@@ -186,6 +225,7 @@ class HomeViewModel(
 
                 // Speak immediately before any remote persistence
                 if (result.error == null) {
+                    lastSpokenTranslation = result.translatedText
                     if (isReply) {
                         if (!hasVoice) {
                             _replyState.value = ReplyState.Idle
@@ -229,6 +269,10 @@ class HomeViewModel(
 
     fun stopAndSaveSession() {
         container.speechEngine.stopListening()
+        if (_isConversationMode.value) {
+            stopConversationMic()
+            _isConversationMode.value = false
+        }
         // Reset reply state immediately
         _replyState.value = ReplyState.Idle
         wasListeningBeforeReply = false
@@ -259,12 +303,169 @@ class HomeViewModel(
 
     fun onStartStopClicked(hasPermission: Boolean) {
         val isListening = container.speechEngine.isListening.value
-        if (isListening || _replyState.value !is ReplyState.Idle) {
+        val isConversation = _isConversationMode.value
+        if (isListening || isConversation || _replyState.value !is ReplyState.Idle) {
             stopAndSaveSession()
         } else {
             if (hasPermission) {
                 container.speechEngine.startListening(_srcLanguage.value.code, MessageDirection.LISTEN)
             }
+        }
+    }
+
+    fun toggleConversationMode(hasPermission: Boolean) {
+        if (!_isConversationMode.value) {
+            if (!hasPermission) return
+            if (!container.translationRouter.isOnline()) {
+                container.speechEngine.emitSnackbarNotice("Conversation mode needs cloud — connect to internet")
+                return
+            }
+            container.speechEngine.stopListening()
+            _replyState.value = ReplyState.Idle
+            wasListeningBeforeReply = false
+            _isConversationMode.value = true
+            consecutiveCloudAudioFailures = 0
+            lastSpokenTranslation = null
+            startConversationMic()
+        } else {
+            _isConversationMode.value = false
+            stopConversationMic()
+        }
+    }
+
+    private fun startConversationMic() {
+        container.conversationMicSource.onVadClipReady = { wavBytes ->
+            conversationChannel.trySend(wavBytes)
+        }
+        container.conversationMicSource.start(createPipe = false)
+    }
+
+    private fun stopConversationMic() {
+        container.conversationMicSource.stop()
+        container.conversationMicSource.onVadClipReady = null
+        _isTranslatingClip.value = false
+        _conversationStatusNotice.value = null
+    }
+
+    private fun fallbackToNormalMode(reason: String) {
+        viewModelScope.launch {
+            if (_isConversationMode.value) {
+                _isConversationMode.value = false
+                stopConversationMic()
+                container.speechEngine.emitSnackbarNotice(reason)
+                container.speechEngine.startListening(_srcLanguage.value.code, MessageDirection.LISTEN)
+            }
+        }
+    }
+
+    private fun showIgnoredNotice() {
+        viewModelScope.launch {
+            _conversationStatusNotice.value = "Ignored"
+            delay(1500)
+            if (_conversationStatusNotice.value == "Ignored") {
+                _conversationStatusNotice.value = null
+            }
+        }
+    }
+
+    private suspend fun processConversationClip(wavBytes: ByteArray) {
+        if (!_isConversationMode.value) return
+        if (!container.translationRouter.isOnline()) {
+            Log.w(tag, "Offline in conversation mode; falling back to normal mode")
+            fallbackToNormalMode("Conversation mode needs cloud — switching to normal mode")
+            return
+        }
+
+        _isTranslatingClip.value = true
+        try {
+            val src = _srcLanguage.value
+            val tgt = _tgtLanguage.value
+            val (result, latency) = try {
+                val res = container.translationRouter.processConversationAudio(wavBytes, src, tgt)
+                consecutiveCloudAudioFailures = 0
+                res
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                Log.e(tag, "Conversation cloud call failed: ${e.message}", e)
+                consecutiveCloudAudioFailures++
+                if (consecutiveCloudAudioFailures >= 2) {
+                    fallbackToNormalMode("Conversation mode needs cloud — switching to normal mode")
+                }
+                return
+            }
+
+            // If noise or other, drop silently and show "Ignored" for 1.5s
+            if (result.detected == "noise" || result.detected == "other") {
+                showIgnoredNotice()
+                return
+            }
+
+            // Self-echo guard: if transcript has >80% similarity to last spoken translation, drop it
+            val lastSpoken = lastSpokenTranslation
+            if (!lastSpoken.isNullOrBlank()) {
+                val similarity = ConversationAudioUtils.calculateNormalizedLevenshtein(result.transcript, lastSpoken)
+                if (similarity > 0.80f) {
+                    Log.i(tag, "Self-echo detected (similarity=$similarity > 0.80). Dropping utterance: '${result.transcript}'")
+                    showIgnoredNotice()
+                    return
+                }
+            }
+
+            val isReply = (result.detected == "tgt")
+            val direction = if (isReply) MessageDirection.REPLY else MessageDirection.LISTEN
+            val lineSrc = if (isReply) tgt else src
+            val lineTgt = if (isReply) src else tgt
+
+            val hasVoice = container.voiceOut.hasVoice(lineTgt.code)
+            val voiceNoticeText = if (!hasVoice) {
+                "No ${lineTgt.name} voice on this phone — showing text"
+            } else null
+
+            val line = TranslationLine(
+                direction = direction,
+                original = result.transcript,
+                translated = result.translation,
+                srcLang = lineSrc.code,
+                tgtLang = lineTgt.code,
+                inferenceSource = HybridSource.IN_CLOUD,
+                latencyMs = latency,
+                routeReason = "Cloud · Gemini audio · ${latency}ms",
+                isOffline = false,
+                translationError = null,
+                voiceNotice = voiceNoticeText,
+                isSpokenAloud = false
+            )
+            currentSessionLines.add(line)
+            container.translationRouter.updateTelemetry(HybridSource.IN_CLOUD, latency)
+
+            // Speak output
+            lastSpokenTranslation = result.translation
+            if (isReply) {
+                if (hasVoice) {
+                    container.voiceOut.speakReplyAloud(result.translation, lineTgt.code)
+                }
+            } else {
+                container.voiceOut.speakListen(result.translation, lineTgt.code)
+            }
+
+            // Privacy Guard check before saving to Firestore
+            val settings = container.userPreferencesRepository.settingsFlow.first()
+            val sanitizedOriginal = container.translationRouter.sanitizeTranscriptForPersistence(
+                result.transcript,
+                settings.privacyGuardEnabled
+            )
+            val lineToSave = if (sanitizedOriginal != result.transcript) {
+                line.copy(original = sanitizedOriginal)
+            } else {
+                line
+            }
+
+            val sid = currentSessionId
+            viewModelScope.launch {
+                container.historyRepository.addLineToSession(sid, lineToSave)
+            }
+        } finally {
+            _isTranslatingClip.value = false
         }
     }
 
@@ -333,6 +534,7 @@ class HomeViewModel(
 
     override fun onCleared() {
         super.onCleared()
+        stopConversationMic()
         if (container.sessionController != null) {
             container.sessionController = null
         }

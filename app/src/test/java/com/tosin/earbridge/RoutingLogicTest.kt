@@ -42,7 +42,7 @@ class RoutingLogicTest {
     }
 
     @Test
-    fun testRouting_whenCheckingAndSupportedPair_routesToDeviceFirstWithTryingReason() {
+    fun testRouting_whenCheckingAndSupportedPair_routesToCloudFirstWithNanoNotReadyReason() {
         val decision = TranslationRouter.decideRouting(
             isOnline = true,
             policy = "smart",
@@ -52,8 +52,8 @@ class RoutingLogicTest {
             onDeviceStatus = "CHECKING",
             quotaExceeded = false
         )
-        assertEquals(SelectedModelType.DEVICE_FIRST, decision.modelType)
-        assertEquals("Trying on-device…", decision.reason)
+        assertEquals(SelectedModelType.CLOUD_FIRST, decision.modelType)
+        assertEquals("cloud: Nano not ready", decision.reason)
     }
 
     @Test
